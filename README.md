@@ -339,6 +339,10 @@ protocol, debugging options and the lessons learned along the way.
 - Copy-protected originals that need more than a sector image (`.adf`)
   can hold don't work: no `.apd`, `.jfd` or `.hfe` images yet.
 
+## Roadmap
+
+See [TODO.md](TODO.md) for proposed work and how to verify it.
+
 ## Credits
 
 - [MAME](https://www.mamedev.org)'s Archimedes drivers (MEMC, IOC, VIDC1a,
