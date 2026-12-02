@@ -9,6 +9,11 @@
  *   737280   DOS 720K   80, 2, 9 of 512 (1-9)
  *   1638400  ADFS F     80, 2, 10 of 1024 (0-9), high density
  *   1474560  DOS 1.44M  80, 2, 18 of 512 (1-18), high density
+ * Any other size up to a track over 800 KB is ADFS D/E: images cut short
+ * (the unused end left out, at a cylinder, a side or a sector: 814080,
+ * 815104, ... in the TOSEC sets) get the rest of their last track and the
+ * tracks after it blank; a longer one's surplus (820224: a sector more) is
+ * left out and left alone.
  * Kept in memory; written tracks go back to the file at arc_floppy_flush().
  * New 800 KB images come formatted (ADFS E, empty), others blank.
  */
@@ -64,9 +69,9 @@ static bool geometry(floppy_t *d)
             return true;
         }
     }
-    /* Shorter ADFS E images (the last tracks left out) */
-    if (d->size % 10240 == 0 && d->size < 819200) {
-        d->tracks = (int)(d->size / 10240);
+    /* ADFS D/E cut short or a little long (see the top) */
+    if (d->size <= 819200 + 10240) {
+        d->tracks = d->size >= 819200 ? 80 : (int)((d->size + 10239) / 10240);
         d->sides = 2;
         d->spt = 5;
         d->ssize = 1024;
@@ -105,12 +110,19 @@ bool arc_floppy_insert(int drive, const char *path)
         fclose(f);
         return false;
     }
-    d->data = arc_malloc((size_t)size);
+    /* The whole disc in memory: a short image's missing end blank, a long
+     * one's surplus not read
+     */
+    uint32_t disc = (uint32_t)d->tracks * d->sides * d->spt * d->ssize;
+    uint32_t have = (uint32_t)size < disc ? (uint32_t)size : disc;
+    d->data = arc_malloc(disc);
     if (!d->data) {
         fclose(f);
         return false;
     }
-    bool ok = fread(d->data, 1, (size_t)size, f) == (size_t)size;
+    bool ok = fread(d->data, 1, have, f) == have;
+    memset(d->data + have, 0, disc - have);
+    d->size = disc;
     fclose(f);
     if (!ok) {
         free(d->data);
