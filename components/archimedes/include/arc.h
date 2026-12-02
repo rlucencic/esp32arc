@@ -60,6 +60,10 @@ typedef struct {
     void (*picture_ready)(void);        /* a frame's display began: call arc_copy_picture() soon
                                            (before the frame ends; on another core if you like).
                                            NULL: the emulation copies it itself */
+    bool copy_by_line;                  /* the emulation copies each line as the raster passes it
+                                           (picture_ready unused): what a program draws during
+                                           the frame as a display shows it (Poizone's scrolling
+                                           message), at the emulation's cost (the desktop) */
     uint16_t cmos_year;                 /* the year now (for RISC OS's two year bytes) */
 } arc_config_t;
 

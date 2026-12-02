@@ -69,6 +69,13 @@ static frame_t s_frames[3];
 #define COPYING         0x10u
 static uint32_t s_state;
 static int s_copying;
+static struct {
+    bool on;                            /* a frame being copied line by line */
+    uint32_t done;                      /* its bytes copied */
+} s_lines;
+static void lines_start(void);
+static void lines_to(int n);
+static void lines_finish(void);
 static uint32_t s_queued;               /* the signature last given to be copied */
 static uint32_t s_taken;                /* the presenter took a picture (it sets it) */
 static uint32_t s_since_taken, s_interval = 2 << 4;
@@ -275,6 +282,9 @@ static void snapshot(void)
  */
 static void queue_copy(void)
 {
+    if (s_lines.on) {
+        lines_finish();
+    }
     /* The presenter on the board takes a picture every few frames: only
      * the frame before it's expected to is copied (copying all of them
      * would take the memory from the emulation for nothing). The frames
@@ -307,11 +317,53 @@ static void queue_copy(void)
     s_queued = s_now.signature;
     s_copied = true;
     __atomic_fetch_or(&s_state, COPYING, __ATOMIC_RELEASE);
-    if (arc.cfg.picture_ready) {
+    if (arc.cfg.copy_by_line) {
+        lines_start();
+    } else if (arc.cfg.picture_ready) {
         arc.cfg.picture_ready();
     } else {
         arc_copy_picture();
     }
+}
+
+/* The frame's buffer for need bytes; false if there's no memory for it */
+static bool frame_buffer(frame_t *fr, uint32_t need)
+{
+    if (need > fr->cap) {
+        free(fr->data);
+        fr->cap = (need + 0xFFFF) & ~0xFFFFu;
+        fr->data = arc_calloc(1, fr->cap);
+        if (!fr->data) {
+            fr->cap = 0;
+        }
+    }
+    return fr->data != NULL;
+}
+
+/* Bytes from..to of the frame out of RAM: from Vinit on, wrapping from
+ * Vend to Vstart
+ */
+static void copy_bytes(frame_t *fr, uint32_t from, uint32_t to)
+{
+    const picture_t *p = &fr->pic;
+    uint32_t size = p->vend - p->vstart;
+    uint32_t off = (p->start - p->vstart + from) % size;
+    for (uint32_t done = from; done < to;) {
+        uint32_t n = size - off < to - done ? size - off : to - done;
+        memc_copy(fr->data + done, p->vstart + off, n);
+        done += n;
+        off = 0;
+    }
+}
+
+/* The frame being copied is the last copied now, and the copying done */
+static void copy_done(void)
+{
+    uint32_t st = __atomic_load_n(&s_state, __ATOMIC_ACQUIRE);
+    uint32_t want;
+    do {
+        want = (st & ~(COPYING | 3u)) | (uint32_t)s_copying;
+    } while (!__atomic_compare_exchange_n(&s_state, &st, want, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
 }
 
 void arc_copy_picture(void)
@@ -324,33 +376,56 @@ void arc_copy_picture(void)
     picture_t *p = &fr->pic;
     if (p->valid) {
         uint32_t need = p->bytes * (uint32_t)p->height;
-        if (need > fr->cap) {
-            free(fr->data);
-            fr->cap = (need + 0xFFFF) & ~0xFFFFu;
-            fr->data = arc_calloc(1, fr->cap);
-            if (!fr->data) {
-                fr->cap = 0;
-            }
-        }
-        if (fr->data) {
-            /* From Vinit on, wrapping from Vend to Vstart */
-            uint32_t size = p->vend - p->vstart;
-            uint32_t off = (p->start - p->vstart) % size;
-            for (uint32_t done = 0; done < need;) {
-                uint32_t n = size - off < need - done ? size - off : need - done;
-                memc_copy(fr->data + done, p->vstart + off, n);
-                done += n;
-                off = 0;
-            }
+        if (frame_buffer(fr, need)) {
+            copy_bytes(fr, 0, need);
         } else {
             p->valid = false;
         }
     }
-    /* The last copied now, and the copying done */
-    uint32_t want;
-    do {
-        want = (st & ~(COPYING | 3u)) | (uint32_t)s_copying;
-    } while (!__atomic_compare_exchange_n(&s_state, &st, want, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+    copy_done();
+}
+
+/* ---- The copy line by line (copy_by_line): each line's bytes taken as the
+ * raster passes it (a batch of LINES_AT_ONCE at a time), not all at the
+ * display's start: a program drawing during the frame (Poizone's
+ * scrolling message, written as the beam goes) is seen as a display shows
+ * it, and one clearing what was just shown (Lander) too.
+ */
+static void lines_start(void)
+{
+    frame_t *fr = &s_frames[s_copying];
+    picture_t *p = &fr->pic;
+    if (p->valid && !frame_buffer(fr, p->bytes * (uint32_t)p->height)) {
+        p->valid = false;
+    }
+    if (!p->valid) {
+        copy_done();
+        return;
+    }
+    s_lines.on = true;
+    s_lines.done = 0;
+}
+
+/* The lines before line n of the display (0 at its start) */
+static void lines_to(int n)
+{
+    frame_t *fr = &s_frames[s_copying];
+    const picture_t *p = &fr->pic;
+    if (n > p->height) {
+        n = p->height;
+    }
+    uint32_t to = p->bytes * (uint32_t)(n > 0 ? n : 0);
+    if (to > s_lines.done) {
+        copy_bytes(fr, s_lines.done, to);
+        s_lines.done = to;
+    }
+}
+
+static void lines_finish(void)
+{
+    lines_to(s_frames[s_copying].pic.height);
+    s_lines.on = false;
+    copy_done();
 }
 
 /* The presenter's frame: the last copied, from its signature() on */
@@ -398,6 +473,13 @@ void vidc_line_end(void)
         vidc.flyback = true;
         vidc.vidc_frames++;
         ioc_irqa(IRQA_VSYNC);
+    }
+    if (s_lines.on) {
+        if (vidc.display) {
+            lines_to(vidc.line - vdsr);
+        } else {
+            lines_finish();
+        }
     }
     if (vidc.display && vidc.dma_ticks) {
         /* the CPU waits while the video takes the bus: time it doesn't get */
