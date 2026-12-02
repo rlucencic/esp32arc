@@ -39,6 +39,8 @@ vidc_t vidc;
 typedef struct {
     bool valid;
     int width, height, bpp_log;
+    int top, bottom;                    /* the lines inside the border's window (VBSR-VBER): the
+                                           rest blanked, as VIDC does */
     uint32_t start, vstart, vend;       /* physical: the first byte, the buffer */
     uint32_t bytes;                     /* a line */
     uint16_t pal[16];
@@ -220,6 +222,15 @@ static void snapshot(void)
     int hder = RAW(0x90) * 2 + xstep[bpp];
     p->width = hder - hdsr;
     p->height = RAW(0xB0) - RAW(0xAC);
+    /* VIDC shows the display only inside the border's window: a game may
+     * end that early (Chuck Rock's title: 256 lines of display, the border
+     * ending after 200, the rest memory it didn't draw)
+     */
+    p->top = RAW(0xA8) > RAW(0xAC) ? RAW(0xA8) - RAW(0xAC) : 0;
+    p->bottom = RAW(0xB4) < RAW(0xB0) ? RAW(0xB4) - RAW(0xAC) : p->height;
+    if (p->bottom < p->top) {
+        p->bottom = p->top;
+    }
     p->bpp_log = bpp;
     p->valid = memc.video_dma && p->width > 0 && p->width <= ARC_SCREEN_MAX_W && p->height > 0 &&
                p->height <= ARC_SCREEN_MAX_H;
@@ -263,6 +274,7 @@ static void snapshot(void)
     }
     uint32_t h = hash(2166136261u, &s_written, sizeof(s_written));
     h = hash(h, &p->width, sizeof(int) * 3);
+    h = hash(h, &p->top, sizeof(int) * 2);
     h = hash(h, &p->start, sizeof(uint32_t) * 4);
     h = hash(h, p->pal, sizeof(p->pal));
     h = hash(h, &p->pointer, sizeof(bool));
@@ -575,7 +587,7 @@ void arc_render_line_rgb565(int y, uint16_t *dst)
         return;
     }
     int w = p->width;
-    if (y < 0 || y >= p->height) {
+    if (y < 0 || y >= p->height || y < p->top || y >= p->bottom) {
         memset(dst, 0, (size_t)w * sizeof(uint16_t));
         return;
     }
