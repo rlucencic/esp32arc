@@ -154,7 +154,7 @@ static void interrupt(void)
 
 static bool master(void)
 {
-    return !(ide.select & 0x10) && ide.f;
+    return !(ide.select & 0x10);
 }
 
 /* The task file's address as a sector of the image, or -1 */
@@ -234,6 +234,10 @@ static void command(uint8_t c)
 {
     if (!master()) {
         return;                         /* nobody there */
+    }
+    if (!ide.f) {
+        abort_command(ER_ABRT);         /* no image inserted: fail immediately */
+        return;
     }
     if (arc_fdc_log) {
         ARC_LOG("IDE %02X: count %u, sector %u, cylinder %u, head %u, features %02X", c, ide.count, ide.sector,
