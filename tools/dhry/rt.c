@@ -16,7 +16,8 @@ __asm__(
     "1:  stmfd sp!, {r4-r12, lr}\n"
     "    ldr r0, =saved_sp\n"
     "    str sp, [r0]\n"
-    "    ldr sp, =stack_top\n"
+    "    ldr r0, =stack_top\n"
+    "    ldr sp, [r0]\n"
     "    bl entry\n"
     "    ldr r0, =saved_sp\n"
     "    ldr sp, [r0]\n"
@@ -25,8 +26,10 @@ __asm__(
     ".text\n");
 
 extern int results[8];
-unsigned saved_sp;
-static unsigned char s_stack[16384] __attribute__((aligned(8)));
+/* BASIC's stack pointer, kept out of the BSS that entry() clears */
+unsigned saved_sp __attribute__((section(".data")));
+/* the stack after the BSS (link.ld), which entry() clears while running on it */
+static unsigned char s_stack[16384] __attribute__((aligned(8), section(".stack")));
 unsigned char *stack_top = s_stack + sizeof(s_stack);
 extern char __bss_start[], __bss_end[];
 

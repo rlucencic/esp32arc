@@ -34,8 +34,10 @@
 #define FRAME_TICKS         (arc.tick_mhz * 1000000u / ARC_FRAME_HZ)
 #define US(n)               ((uint64_t)(n) * arc.tick_mhz)     /* microseconds in ticks */
 
-/* The A3010's, A3020's and A5000's I/O: the 82C711 (the A5000's 82C710), the IOEB */
-#define ARC_HAS_711         (arc.cfg.model != ARC_MODEL_A440)
+/* The A3010's, A3020's and A5000's I/O: the 82C711 (the A5000's 82C710), the IOEB; the
+ * A440's and A540's the WD1772 and the latches
+ */
+#define ARC_HAS_711         (arc.cfg.model != ARC_MODEL_A440 && arc.cfg.model != ARC_MODEL_A540)
 /* The 82C711's IDE wired to a connector (not on the A3010) */
 #define ARC_HAS_IDE         (ARC_HAS_711 && arc.cfg.model != ARC_MODEL_A3010)
 
@@ -70,6 +72,15 @@ void arc_update_interrupts(void);
 
 /* ---- memc.c: the MEMC1a ---- */
 
+/* Physical pages: four MEMCs' 128 (16 MB of 32 KB) where the machines with more than one are
+ * (the desktop's ARM2_ARM3 builds), else one's (the boards': 1.1 KB of internal RAM less)
+ */
+#ifdef ARM2_ARM3
+#define MEMC_PAGES          512
+#else
+#define MEMC_PAGES          128
+#endif
+
 typedef struct {
     uint32_t control;
     int psize;                          /* page size: 4 KB << psize */
@@ -79,8 +90,9 @@ typedef struct {
     uint32_t vinit, vstart, vend, cinit;    /* physical RAM, bytes */
     uint32_t sstart, sendn;             /* the next sound buffer */
     uint32_t sptr, send;                /* the one playing */
-    int16_t phys_to_log[128];           /* -1: none */
-    uint8_t phys_ppl[128];
+    int16_t phys_to_log[MEMC_PAGES];    /* -1: none (MEMC n's pages from n x 128) */
+    uint8_t phys_ppl[MEMC_PAGES];
+    int memcs;                          /* how many: one for each 4 MB (the A540's up to four) */
     int16_t log_to_phys[8192];          /* by logical page of the current size; -1 */
     uint32_t watch_lo, watch_hi;        /* the screen's bytes in physical RAM */
     uint32_t ram_mask;                  /* a physical address's bits that reach the RAM */

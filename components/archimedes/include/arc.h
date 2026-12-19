@@ -34,6 +34,10 @@ typedef enum {
                                            only where the ARM2 core has the ARM3 (ARM2_ARM3) */
     ARC_MODEL_A3010,                    /* A3010: the A3020 without its hard disc (the 82C711's IDE
                                            not wired), with two joystick ports on the IOEB */
+    ARC_MODEL_A540,                     /* A540: ARM3 at 26 MHz (its cache), the memory at 12 MHz, a
+                                           MEMC1a for each 4 MB (up to four: 16 MB), the A440's I/O
+                                           (the WD1772, the latches), a video clock latch; its SCSI
+                                           podule not here. ARM2_ARM3 builds only */
 } arc_model_t;
 
 /* The operating systems in ROM */
@@ -59,7 +63,9 @@ typedef struct {
                                            memory at 8 MHz (ARM2_ARM3 builds; the A5000's always) */
     uint8_t *ram;                       /* ram_size bytes, 4 KB aligned */
     uint32_t ram_size;                  /* 512 KB, 1, 2 or 4 MB (the A3010 1 MB and up, the A3020
-                                           and A5000 2 MB and up: RISC OS 3) */
+                                           and A5000 2 MB and up: RISC OS 3); more takes a MEMC for
+                                           each 4 MB (the A540's 8 and 16 MB, a second MEMC's 8 on the
+                                           A440 and A5000), ARM2_ARM3 builds only */
     const uint8_t *rom;                 /* the OS ROM, 4 KB aligned */
     uint32_t rom_size;                  /* 512 KB (Arthur, RISC OS 2) or 2 MB (RISC OS 3) */
     uintptr_t *page_table;              /* ARM2_PAGES entries (64 KB), internal RAM if it fits */

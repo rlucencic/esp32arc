@@ -24,6 +24,13 @@
  * Level 0: user read/write; 1: user read only; 2, 3: no user access (in OS
  * mode user reads them, and writes level 1). The privileged modes reach
  * everything mapped.
+ *
+ * More than 4 MB (the A540's 8 and 16) takes a MEMC for each 4 MB, the
+ * others slaves to the first (which does the DMA): a CAM write's address
+ * bit 7, and above 4 KB pages bit 12 too, says which (MAME's
+ * acorn_memc, Arculator's memc.c), its pages the physical ones from
+ * 128 x its number. With one MEMC writes with bit 7 set aren't its own and
+ * bit 12 is ignored, as before.
  */
 #include <string.h>
 #include "arc_internal.h"
@@ -164,6 +171,7 @@ void memc_reset(void)
     memset(memc.phys_ppl, 0, sizeof(memc.phys_ppl));
     memset(memc.log_to_phys, 0xFF, sizeof(memc.log_to_phys));
     memc.watch_lo = memc.watch_hi = 0;
+    memc.memcs = arc.cfg.ram_size > 4u * 1024 * 1024 ? (int)(arc.cfg.ram_size >> 22) : 1;
     set_ram_wiring();
     set_rom_speed();
     memc_build();
@@ -267,7 +275,7 @@ uint32_t arc_ram_free(void)
     uint32_t page_bytes = ARM2_PAGE_SIZE << memc.psize;
     uint32_t pages = arc.cfg.ram_size / page_bytes;
     uint32_t free = 0;
-    for (uint32_t p = 0; p < pages && p < 128; p++) {
+    for (uint32_t p = 0; p < pages && p < MEMC_PAGES; p++) {
         int lp = memc.phys_to_log[p];
         uint32_t addr = (uint32_t)lp * page_bytes;
         if (lp >= 0 && addr >= 0x8000 && addr < 0x1000000 && memc.phys_ppl[p] >= 2) {
@@ -298,8 +306,16 @@ void memc_write_cam(uint32_t a)
         log = (int)(((a >> 15) & 0xFF) | (((a >> 10) & 3) << 8));
         break;
     }
-    if (a & 0x80) {
-        return;                         /* another MEMC's (the A540 has four) */
+    if (memc.memcs == 1) {
+        if (a & 0x80) {
+            return;                     /* another MEMC's: none here */
+        }
+    } else {
+        int n = (int)((a >> 7) & 1) | (memc.psize ? (int)((a >> 11) & 2) : 0);
+        if (n >= memc.memcs) {
+            return;                     /* a MEMC this machine hasn't got */
+        }
+        phys += n * 128;
     }
     if (arc_memc_log) {
         ARC_LOG("CAM %07X: logical %d (%07X) -> physical %d, level %d, page size %d", (unsigned)a, log,

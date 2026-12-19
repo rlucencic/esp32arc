@@ -8,9 +8,11 @@ Two Archimedes, chosen on the setup screen (Model):
   monitor ID), RISC OS 3.11 only, 2 or 4 MB, an IDE hard disc image.
   The A5000 is deliberately not done on the board (the user's call: it
   would never reach full speed); the desktop has it since 2026-12-19
-  (sdlarc, "The ARM3" below), and the A3010 ("The A3010" below; the
-  core's, which the board could have too: its setup screen doesn't offer
-  it yet).
+  (sdlarc, "The ARM3" below), and the A540 and the A3010 ("The A3010"
+  below). All the later machines are the desktop's only (the user's call,
+  2026-12-19): the ARM3 ones can't start on the board (no `ARM2_ARM3`),
+  and the board's setup screen, console and settings don't offer the
+  A3010 (the A3020's speed; its code is in the core, unreachable there).
 
 Bluetooth/USB keyboard and mouse, the touch screen as a touchpad,
 `.adf` disc images in two floppy drives (and `.hdf` in the IDE drive), an
@@ -223,16 +225,40 @@ lessons).
 
 ## The ARM3 (sdlarc's TODO 1, 2026-12-19: the desktop's)
 
-The core has two more machines where esp32emu's ARM2 core is built with
+The core has three more machines where esp32emu's ARM2 core is built with
 `ARM2_ARM3` (sdlarc, the host build; the board's isn't: `arc_init()`
 refuses them there):
 
 - **The A5000** (`ARC_MODEL_A5000`): an ARM3 at 25 MHz, the memory at 12
   MHz (MEMC1a), the A3020's I/O (`ARC_HAS_711`: the 82C710 is the 82C711
-  to RISC OS, as in Arculator; the IOEB), RISC OS 3.11, 2 or 4 MB (8 would
-  need a second MEMC: not done), the IDE disc; CMOS key `cmos6` in sdlarc.
+  to RISC OS, as in Arculator; the IOEB), RISC OS 3.11, 2, 4 or 8 MB (8:
+  a second MEMC, as IFEL's, Atomwide's and Simtec's cards had), the IDE
+  disc; CMOS key `cmos6` in sdlarc.
 - **The A440 with an ARM3** (`arc_config_t.arm3`, an upgrade's 25 MHz
   over its 8 MHz memory).
+- **The A540** (`ARC_MODEL_A540`, 2026-12-19): an ARM3 at 26 MHz, the
+  memory at 12 MHz (chrisacorns' A540 page: "Memory Clock 12MHz", "MEMC1a
+  x4"; MAME's `aa540` 52 MHz / 2), the A440's I/O (the WD1772, latches A
+  and B; `ARC_HAS_711` false) and its video clock latch at 0x3350048
+  (Arculator), 4, 8 or 16 MB: a MEMC1a for each 4 MB. Its SCSI is a
+  podule (AKA31/AKA32: a WD33C93A, a uPD71071 DMA, SCSIFS in the podule's
+  own ROM, which isn't here): no hard disc. Time: 156 ticks a microsecond
+  (a core cycle 6, a memory cycle 13). sdlarc's CMOS keys `cmos8`-`10`.
+
+**More than one MEMC** (`memc.c`, the A540's 8 and 16 MB, a second
+MEMC's 8 on the A440 and A5000): a CAM write's address bit 7, and above
+4 KB pages bit 12, choose the MEMC (MAME's `acorn_memc`, Arculator's
+`writecam()`), its pages the physical ones from 128 x its number;
+physical RAM plain (8 MB mirrored in the top half, as MAME). One MEMC
+ignores writes with bit 7 set, as before. 512 pages (`MEMC_PAGES`) only
+in `ARM2_ARM3` builds: the board's stays at 128 (1.1 KB of internal RAM),
+and `arc_init()` refuses more RAM than its pages. RISC OS 3.11 finds 8 and
+16 MB (`OS_ReadMemMapInfo`: 32768 x 256 and x 512). RISC OS 2.00 counts
+8 MB ("RISC OS 8192K") but its Wimp refuses more than 4 MB of pages:
+"Too many pages in this machine" (ROM &38709F0), whose error path loads
+R13 from a register holding "TASK", so an address exception (RISC OS
+2.01, the A540's, came for that); Arthur 1.20 uses the first 4 MB.
+sdlarc gives more than 4 MB RISC OS 3.11 only.
 
 Time: `arc.tick_mhz` a clock both the core's and the memory's divide (25
 and 12 MHz: 300 ticks a microsecond, a core cycle 12 ticks, a memory cycle
@@ -261,6 +287,17 @@ another compiler's code):
 | A440 with an ARM3 | 14,992 | 3.41 | A310 with an ARM3 17,326 | 3.66 |
 | A5000 | 18,796 | 4.27 | 22,809 | 4.82 |
 | A5000, `*Cache Off` | 6,830 (VGA's Mode 15) | | | |
+| A540 (ARM3, 26 MHz) | 19,267 | 4.38 | 21,747 (RISC OS 2.01) | 4.60 |
+
+The A540 is within 5% of the real one's ratio; the real A540 measured
+slower than the A5000, under RISC OS 2.01. Dhrystone's runtime (`rt.c`)
+had two faults on the way out until 2026-12-19: its stack pointer was the
+address of `stack_top`, not its value (the stack grew down into the
+program's data), and `saved_sp`, BASIC's stack pointer, was in the BSS
+that `entry()` clears, so BASIC said "Internal error: abort on
+instruction fetch" after the result. Fixed (the stack in a section after
+the BSS, `saved_sp` in .data); the figures above came out the same but
+the A3020's, 7,692 (one centisecond).
 
 With the ARM2's DMA rule the A5000 had 14,184 (3.22); its cache off is the
 A3020 to the tick. The rest (7-11%) is likely the code: !SICK's compiler
@@ -394,6 +431,10 @@ nowhere; no IDEDiscs in its CMOS defaults), 1 MB and up, and:
   fire). The A440, its ARM3 upgrade, the A3020 and the A5000 gave the
   same status lines, pictures and hard disc bytes as before the A3010 and
   the IOEB's control register (a boot, F12, BASIC, at frame 1425).
+- Host, the A540: `ARC_MODEL=540` with 4096, 8192 or 16384 KB (no disc
+  needed); the script's `cam` shows the pages each MEMC maps. Adding it
+  (the MEMCs, its clocks) left the A440, its ARM3, the A3020, the A5000
+  and the A3010 the same to the picture, status line and disc bytes.
 - Host, the A5000: `ARC_MODEL=5000` (an ARM3; `ARC_ARM3=1` the A440's
   upgrade), with `ARC_HD` as the A3020 (without a disc both stop at
   "Initialising...": the CMOS's IDE disc is waited for); the status adds

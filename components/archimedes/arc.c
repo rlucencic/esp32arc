@@ -116,6 +116,12 @@ static void io_write(uint32_t a, uint8_t v)
         switch (a & 0xFFFC) {
         case 0x18: fdc_latch_b(v); break;
         case 0x40: fdc_latch_a(v); break;
+        case 0x48:                      /* the A540's video clock (Arculator) */
+            if (arc.cfg.model == ARC_MODEL_A540) {
+                static const uint16_t khz[4] = { 24000, 25175, 36000, 24000 };
+                vidc_set_clock(khz[v & 3]);
+            }
+            break;
         default: break;
         }
         break;
@@ -341,11 +347,15 @@ bool arc_init(const arc_config_t *cfg)
     if ((cfg->ram_size & (cfg->ram_size - 1)) || (cfg->rom_size & (cfg->rom_size - 1))) {
         return false;                   /* powers of two: they wrap by masks */
     }
+    if (cfg->ram_size > MEMC_PAGES * 32768u) {
+        return false;                   /* more MEMCs than this build has pages for */
+    }
     /* The ARM3: the A5000's, or the A440's upgrade. Its ticks a clock its
      * core's (25 MHz) and the memory's (8, 12) both divide: a core cycle
      * fclk of them, a memory cycle mclk
      */
-    bool arm3 = cfg->model == ARC_MODEL_A5000 || (cfg->model == ARC_MODEL_A440 && cfg->arm3);
+    bool arm3 = cfg->model == ARC_MODEL_A5000 || cfg->model == ARC_MODEL_A540 ||
+                (cfg->model == ARC_MODEL_A440 && cfg->arm3);
 #ifndef ARM2_ARM3
     if (arm3) {
         return false;                   /* (the desktop's: the ARM2 core without the ARM3) */
@@ -359,6 +369,10 @@ bool arc_init(const arc_config_t *cfg)
         arc.tick_mhz = 300;             /* 25 MHz: 12 ticks, 12 MHz: 25 */
         arc.mclk = 25;
         fclk = 12;
+    } else if (cfg->model == ARC_MODEL_A540) {
+        arc.tick_mhz = 156;             /* 26 MHz: 6 ticks, 12 MHz: 13 */
+        arc.mclk = 13;
+        fclk = 6;
     } else if (arm3) {
         arc.tick_mhz = 200;             /* 25 MHz: 8 ticks, 8 MHz: 25 */
         arc.mclk = 25;
@@ -434,7 +448,7 @@ void arc_get_chips(arc_chips_t *c)
     static const uint16_t rom_ns[4] = { 450, 325, 200, 200 };
     c->page_kb = 4 << memc.psize;
     c->pages = (int)(arc.cfg.ram_size / ((uint32_t)ARM2_PAGE_SIZE << memc.psize));
-    for (int p = 0; p < c->pages && p < 128; p++) {
+    for (int p = 0; p < c->pages && p < MEMC_PAGES; p++) {
         c->mapped += memc.phys_to_log[p] >= 0;
     }
     c->os_mode = memc.os_mode;

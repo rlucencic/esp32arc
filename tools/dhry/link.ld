@@ -8,4 +8,5 @@ SECTIONS
     __bss_start = .;
     .bss : { *(.bss*) *(COMMON) }
     __bss_end = .;
+    .stack (NOLOAD) : ALIGN(8) { *(.stack) }
 }

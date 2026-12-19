@@ -8,7 +8,8 @@
  *                            (none yet: the OS's defaults; ARC_BLANKCMOS: zeros)
  *   ARC_MODEL=3020           an A3020/A4000 (ARM250, 82C711, IOEB); 3010 an A3010
  *                            (no IDE, joysticks); 5000 an A5000 (ARM3 at 25 MHz);
- *                            else an A440 (ARC_ARM3=1: with an ARM3)
+ *                            540 an A540 (ARM3 at 26 MHz, 4, 8 or 16 MB); else an
+ *                            A440 (ARC_ARM3=1: with an ARM3)
  *   ARC_FLOPPY0=, _FLOPPY1=  disc images (.adf, .adl, .img)
  *   ARC_HD=<image>           the A3020's IDE disc
  *   ARC_SCRIPT=<file>        lines "<frame> <command> ..." (not before the
@@ -240,7 +241,7 @@ static void run_script(uint32_t frame)
             /* how many physical pages each logical page has */
             int pages = (int)(arc.cfg.ram_size / (4096u << memc.psize));
             int count[8192] = { 0 };
-            for (int p = 0; p < pages && p < 128; p++) {
+            for (int p = 0; p < pages && p < MEMC_PAGES; p++) {
                 if (memc.phys_to_log[p] >= 0) {
                     count[memc.phys_to_log[p]]++;
                 }
@@ -265,7 +266,7 @@ static void run_script(uint32_t frame)
             int n = 0;
             for (int lp = 0; lp < (0x1000000 >> (12 + memc.psize)); lp++) {
                 int phys = -1;
-                for (int p = 0; p < pages && p < 128; p++) {
+                for (int p = 0; p < pages && p < MEMC_PAGES; p++) {
                     if (memc.phys_to_log[p] == lp) {
                         phys = p;
                     }
@@ -545,7 +546,7 @@ int main(int argc, char **argv)
     static arc_config_t cfg;
     const char *model = getenv("ARC_MODEL") ? getenv("ARC_MODEL") : "";
     cfg.model = strstr(model, "3020") ? ARC_MODEL_A3020 : strstr(model, "3010") ? ARC_MODEL_A3010 :
-                strstr(model, "5000") ? ARC_MODEL_A5000 : ARC_MODEL_A440;
+                strstr(model, "5000") ? ARC_MODEL_A5000 : strstr(model, "540") ? ARC_MODEL_A540 : ARC_MODEL_A440;
     cfg.arm3 = getenv("ARC_ARM3") && atoi(getenv("ARC_ARM3"));
     size_t rom_size = 0;
     uint8_t *rom = load_file(argv[1], &rom_size, 4096);
