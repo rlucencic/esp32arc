@@ -31,6 +31,7 @@
 #define KBID        0x81
 #define REPLY_TICKS US(1000)
 #define POLL_TICKS  US(2000)
+#define MIN_HOLD    US(25000)           /* hold brief taps/clicks across >=2 RISC OS 100 Hz ticks */
 #define QUEUE       64
 
 typedef enum { KB_RESET, KB_IDLE, KB_DAT1, KB_DAT2, KB_SINGLE } kb_state_t;
@@ -43,6 +44,7 @@ static struct {
     uint64_t rx_due;                    /* the byte reaches the IOC, NEVER */
     uint64_t poll_due;
     uint8_t down[16];                   /* keys the host was told are down */
+    uint64_t down_at[128];              /* arc_now() when each key went down */
     uint8_t leds;                       /* the LEDs command's bits (00-07) */
 } kb;
 
@@ -491,12 +493,19 @@ static bool next_event(void)
         if (!kb.keys_on && key < 0x70) {
             break;
         }
-        s_tail++;
         bool was = (kb.down[key >> 3] >> (key & 7)) & 1;
         if (down == was) {
+            s_tail++;
             continue;
         }
+        if (!down && arc_now() - kb.down_at[key] < MIN_HOLD) {
+            break;                      /* hold brief clicks/taps so RISC OS's 100 Hz tick sees them */
+        }
+        s_tail++;
         kb.down[key >> 3] ^= (uint8_t)(1u << (key & 7));
+        if (down) {
+            kb.down_at[key] = arc_now();
+        }
         uint8_t base = down ? 0xC0 : 0xD0;
         send_pair((uint8_t)(base | (key >> 4)), (uint8_t)(base | (key & 15)));
         return true;

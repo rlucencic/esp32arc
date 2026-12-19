@@ -198,6 +198,7 @@ void keyboard_event(void);
 
 /* ---- cmos.c: the PCF8583 on the IOC's I2C lines ---- */
 
+void cmos_init(void);
 void cmos_reset(void);
 void cmos_lines(bool scl, bool sda);    /* the IOC drives them (open drain: 1 releases) */
 bool cmos_sda(void);                    /* what the PCF8583 drives (1: released) */

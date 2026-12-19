@@ -14,8 +14,11 @@ Proposed work in priority order. See [Development](README.md#development) for th
    speaker. Save a host image and a Tab5 LCD capture at the same palette
    checkpoint.
 
-3. **Define the guest clock behavior.** Use the PCF8583 path in
-   `components/archimedes/cmos.c` to check what RISC OS sees when it sets the
-   clock, when the board synchronizes later, and across a warm reset and year
-   rollover. Choose a guest setting policy and verify it first in the host I²C
-   path.
+3. **Define the guest clock behavior.** Done (2026-12-19) in
+   `components/archimedes/cmos.c`: defaults to host wall clock (auto-syncing
+   CMOS `C0`/`C1` if NTP jumps the host year after boot while preserving the
+   RISC OS 3 checksum); once the guest writes PCF8583 clock registers
+   `01`-`06`, switches to guest-set mode advancing by emulated frames (20 ms),
+   immune to host NTP jumps, handling control bit 7 stop/resume, leap years,
+   year/century rollover, and persisting across warm resets (`arc_reset()`).
+   Verified via host I²C tests and RISC OS 3.11.

@@ -166,17 +166,21 @@ void arc_hd_eject(void);
 const char *arc_hd_path(void);
 uint64_t arc_hd_size(void);
 /* A blank disc; formatted (empty, as HForm leaves it) at the sizes
- * arc_hd_blank_size(0, 1, 2) gives (40, 81, 162 cylinders: 20, 40, 80 MB)
+ * arc_hd_blank_size(0, 1, 2) gives (40, 81, 162 cylinders: 20, 40, 80 MB).
+ * arc_hd_create_named() sets its ADFS disc name (up to 10 characters;
+ * NULL keeps the template's "IDEDisc4")
  */
 bool arc_hd_create(const char *path, uint32_t bytes);
+bool arc_hd_create_named(const char *path, uint32_t bytes, const char *name);
 uint32_t arc_hd_blank_size(int i);
 bool arc_hd_dirty(void);
 void arc_hd_flush(void);
 void arc_hd_status(uint32_t *reads, uint32_t *writes, bool *active);
 
 /* ---- The SCSI card's disc (SCSI ID 0; .hdf as the IDE's: raw 512-byte
- * blocks; arc_hd_create() makes blank ones). ARC_PODULES builds: the others
- * have no card and take none ---- */
+ * blocks; arc_hd_create_named() makes blank ones) and CD-ROM (SCSI ID 4;
+ * .iso: 2048-byte blocks, CDFS with the AKA32/AKA35 ROM). ARC_PODULES builds:
+ * the others have no card and take none ---- */
 
 bool arc_scsi_fitted(void);             /* a card in the machine running */
 bool arc_scsi_insert(const char *path);
@@ -186,6 +190,12 @@ uint64_t arc_scsi_size(void);
 bool arc_scsi_dirty(void);
 void arc_scsi_flush(void);
 void arc_scsi_status(uint32_t *reads, uint32_t *writes, bool *active);
+
+bool arc_cd_insert(const char *path);
+void arc_cd_eject(void);
+const char *arc_cd_path(void);
+uint64_t arc_cd_size(void);
+void arc_cd_status(uint32_t *reads, bool *active);
 
 typedef struct {
     int light;                          /* the drive being read or written, -1 */

@@ -646,6 +646,9 @@ int main(int argc, char **argv)
     if (getenv("ARC_SCSI") && !arc_scsi_insert(getenv("ARC_SCSI"))) {
         fprintf(stderr, "can't open %s\n", getenv("ARC_SCSI"));
     }
+    if (getenv("ARC_CD") && !arc_cd_insert(getenv("ARC_CD"))) {
+        fprintf(stderr, "can't open %s\n", getenv("ARC_CD"));
+    }
     arc_audio_enable(wav != NULL);
     if (getenv("ARC_HD") && !arc_hd_insert(getenv("ARC_HD"))) {
         fprintf(stderr, "can't open %s\n", getenv("ARC_HD"));

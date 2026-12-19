@@ -71,11 +71,16 @@ static struct {
     uint8_t sel, base, mask;
     wd33c93_t sbic;
     scsi_target_t disc;
+    scsi_target_t cdrom;
     /* the disc's image */
     FILE *f;
     char path[256];
     uint64_t size;
     bool dirty;
+    /* the CD-ROM's image */
+    FILE *cd_f;
+    char cd_path[256];
+    uint64_t cd_size;
     uint8_t backplane_mask;
 } card;
 
@@ -443,12 +448,77 @@ bool arc_scsi_fitted(void)
     return card.fitted;
 }
 
+/* ---- The CD-ROM (SCSI ID 4, 2048-byte blocks) ---- */
+
+static bool cd_read(void *ctx, uint64_t offset, void *buf, uint32_t bytes)
+{
+    (void)ctx;
+    return card.cd_f && fseeko(card.cd_f, (off_t)offset, SEEK_SET) == 0 && fread(buf, 1, bytes, card.cd_f) == bytes;
+}
+
+static void cd_medium(void)
+{
+    scsi_io_t io = { .read = cd_read, .write = NULL, .ctx = NULL };
+    scsi_medium(&card.cdrom, &io, card.cd_f ? card.cd_size : 0, true);
+}
+
+bool arc_cd_insert(const char *path)
+{
+    arc_cd_eject();
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        return false;
+    }
+    fseeko(f, 0, SEEK_END);
+    off_t size = ftello(f);
+    if (size < 2048) {
+        fclose(f);
+        return false;
+    }
+    card.cd_f = f;
+    card.cd_size = (uint64_t)size & ~(uint64_t)2047;
+    snprintf(card.cd_path, sizeof(card.cd_path), "%s", path);
+    ARC_LOG("SCSI CD-ROM: %s, %llu blocks", path, (unsigned long long)(card.cd_size / 2048));
+    cd_medium();
+    return true;
+}
+
+void arc_cd_eject(void)
+{
+    if (card.cd_f) {
+        fclose(card.cd_f);
+        card.cd_f = NULL;
+    }
+    card.cd_path[0] = 0;
+    card.cd_size = 0;
+    cd_medium();
+}
+
+const char *arc_cd_path(void)
+{
+    return card.cd_f ? card.cd_path : NULL;
+}
+
+uint64_t arc_cd_size(void)
+{
+    return card.cd_f ? card.cd_size : 0;
+}
+
+void arc_cd_status(uint32_t *reads, bool *active)
+{
+    *reads = card.cdrom.reads;
+    *active = card.cdrom.phase != SCSI_PHASE_FREE;
+}
+
 /* ---- Setting up ---- */
 
 void podule_init(void)
 {
     static const scsi_drive_t drive = {
         .type = SCSI_DISK, .vendor = "ESP32ARC", .product = "SCSI disc", .revision = "1.0", .block = 512,
+    };
+    static const scsi_drive_t cd = {
+        .type = SCSI_CDROM, .vendor = "SONY", .product = "CD-ROM CDU-541", .revision = "1.0", .block = 2048,
     };
     card.fitted = arc.cfg.scsi_rom != NULL && (arc.cfg.scsi_rom_size == 32768 || arc.cfg.scsi_rom_size == 65536);
     card.rom = arc.cfg.scsi_rom;
@@ -458,10 +528,16 @@ void podule_init(void)
         scsi_attach(&card.disc, &drive);
         medium();
     }
+    if (!scsi_present(&card.cdrom)) {
+        scsi_init(&card.cdrom);
+        scsi_attach(&card.cdrom, &cd);
+        cd_medium();
+    }
     wd33c93_config_t cfg = {
         .clock_hz = SBIC_HZ, .time_hz = arc.tick_mhz * 1000000u, .ctx = NULL, .irq = sbic_irq, .dma = dma,
     };
     cfg.bus[0] = &card.disc;
+    cfg.bus[4] = &card.cdrom;
     wd33c93_init(&card.sbic, &cfg);
 }
 
@@ -476,6 +552,7 @@ void podule_reset(void)
     card.backplane_mask = 0x0F;
     if (card.fitted) {
         scsi_bus_reset(&card.disc);
+        scsi_bus_reset(&card.cdrom);
         wd33c93_reset(&card.sbic, arc_now());
         update();
     }
@@ -504,6 +581,22 @@ void arc_scsi_status(uint32_t *reads, uint32_t *writes, bool *active)
 bool arc_scsi_fitted(void)
 {
     return false;
+}
+
+bool arc_cd_insert(const char *path)
+{
+    (void)path;
+    return false;
+}
+
+void arc_cd_eject(void) {}
+const char *arc_cd_path(void) { return NULL; }
+uint64_t arc_cd_size(void) { return 0; }
+
+void arc_cd_status(uint32_t *reads, bool *active)
+{
+    *reads = 0;
+    *active = false;
 }
 
 #endif

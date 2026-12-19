@@ -435,6 +435,7 @@ bool arc_init(const arc_config_t *cfg)
     (void)fclk;
 #endif
     memset(cfg->ram, 0, cfg->ram_size);
+    cmos_init();
 #ifdef ARC_PODULES
     podule_init();
 #else

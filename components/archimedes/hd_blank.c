@@ -16,6 +16,7 @@ typedef struct {
 
 typedef struct {
     uint32_t cylinders;
+    uint32_t map0, map1;                /* the two zone-0 map sectors (disc name and zone check) */
     const run_t *runs;
     size_t run_count;
     const uint8_t *data;
@@ -224,9 +225,9 @@ static const run_t s_runs_162[] = {
 };
 
 static const template_t s_templates[] = {
-    { 40, s_runs_40, sizeof(s_runs_40) / sizeof(s_runs_40[0]), s_data_40 },
-    { 81, s_runs_81, sizeof(s_runs_81) / sizeof(s_runs_81[0]), s_data_81 },
-    { 162, s_runs_162, sizeof(s_runs_162) / sizeof(s_runs_162[0]), s_data_162 },
+    { 40, 0x08DC200, 0x08DD800, s_runs_40, sizeof(s_runs_40) / sizeof(s_runs_40[0]), s_data_40 },
+    { 81, 0x1333000, 0x1335A00, s_runs_81, sizeof(s_runs_81) / sizeof(s_runs_81[0]), s_data_81 },
+    { 162, 0x26E3000, 0x26E8200, s_runs_162, sizeof(s_runs_162) / sizeof(s_runs_162[0]), s_data_162 },
 };
 
 #define CYLINDER_BYTES  (16u * 63 * 512)
@@ -248,7 +249,39 @@ static const template_t *find(uint32_t bytes)
     return NULL;
 }
 
-bool arc_hd_create(const char *path, uint32_t bytes)
+/* FileCore new-map zone checksum (512-byte sector): 32-bit end-around sum
+ * from the last word down to word 0 (byte 0 masked off), XORed to a byte
+ */
+static uint8_t zone_check(const uint8_t *sec)
+{
+    uint64_t acc = 0;
+    for (int i = 508; i >= 0; i -= 4) {
+        uint32_t w = (uint32_t)sec[i] | (uint32_t)sec[i + 1] << 8 |
+                     (uint32_t)sec[i + 2] << 16 | (uint32_t)sec[i + 3] << 24;
+        if (i == 0) {
+            w &= 0xFFFFFF00u;
+        }
+        acc = (acc & 0xFFFFFFFFu) + w + (acc >> 32);
+    }
+    uint32_t v = (uint32_t)acc;
+    return (uint8_t)(v ^ (v >> 8) ^ (v >> 16) ^ (v >> 24));
+}
+
+static void rename_zone0(uint8_t *sec, const char *name)
+{
+    memset(sec + 0x1A, 0, 10);
+    size_t len = strlen(name);
+    if (len > 10) {
+        len = 10;
+    }
+    memcpy(sec + 0x1A, name, len);
+    if (len < 10) {
+        sec[0x1A + len] = '\r';
+    }
+    sec[0] = zone_check(sec);
+}
+
+bool arc_hd_create_named(const char *path, uint32_t bytes, const char *name)
 {
     FILE *f = fopen(path, "wb");
     if (!f) {
@@ -274,7 +307,20 @@ bool arc_hd_create(const char *path, uint32_t bytes)
             }
             next++;
         }
+        if (t && name && *name) {
+            if (t->map0 >= done && t->map0 + 512 <= done + n) {
+                rename_zone0(block + (t->map0 - done), name);
+            }
+            if (t->map1 >= done && t->map1 + 512 <= done + n) {
+                rename_zone0(block + (t->map1 - done), name);
+            }
+        }
         ok = fwrite(block, 1, n, f) == n;
     }
     return fclose(f) == 0 && ok;
+}
+
+bool arc_hd_create(const char *path, uint32_t bytes)
+{
+    return arc_hd_create_named(path, bytes, NULL);
 }
