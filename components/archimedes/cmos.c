@@ -108,7 +108,7 @@ void cmos_reset(void)
 
 /* Each OS's own defaults (what R-power-on on Arthur, Delete-power-on on
  * RISC OS sets: the desktop at start, a TV's modes), with two floppy
- * drives (C7 bits 2-0) instead of one, and on the A3020 its IDE disc (C7
+ * drives (C7 bits 2-0) instead of one, and on the A3020 and A5000 the IDE disc (C7
  * bits 7-6); the year is set at reset
  */
 typedef struct {
@@ -155,7 +155,7 @@ void arc_cmos_defaults(arc_model_t model, arc_os_t os, uint8_t *cmos)
     for (size_t i = 0; i < tables[os].n; i++) {
         cmos[tables[os].bytes[i].at] = tables[os].bytes[i].value;
     }
-    if (model != ARC_MODEL_A440) {
+    if (model != ARC_MODEL_A440 && model != ARC_MODEL_A3010) {
         cmos[0xC7] |= 0x40;             /* IDEDiscs 1 */
     }
     if (os == ARC_OS_RISCOS3) {

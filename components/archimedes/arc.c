@@ -20,14 +20,35 @@ static uint64_t s_frame_start;
 
 #define IO_TICKS    (arc.tick_mhz / 2)  /* an IOC cycle's wait: 0.5 us */
 
-/* The A3020's IOEB (bank 5): ID, the VIDC's clock, the monitor's ID */
+/* The IOEB (bank 5): ID, the VIDC's clock, the monitor's ID, the A3010's
+ * joysticks.
+ *
+ * The monitor lead's ID lines (bits 0-3) are each high, low or the
+ * horizontal sync; the control register's bit 2 inverts the sync they see,
+ * which is how RISC OS 3.11 tells a sync line from the others (it reads
+ * them 256 times with the bit set and clear). Its lead table: ID0 low with
+ * ID1 and ID2 high a VGA monitor (MonitorType 3, mode 27), three other
+ * multisync and VGA leads, anything else a TV (mode 12, 50 Hz). The A3010's
+ * is the standard monitor's or a TV's (ID0 the sync, the others high); the
+ * A3020's and A5000's a colour VGA monitor's (ID0 tied low, as on a VGA
+ * connector), which they always had here: before the inversion was there,
+ * RISC OS saw the sync line as low.
+ */
 static uint8_t ioeb_read(uint32_t a)
 {
     switch (a & 0xF8) {
     case 0x50:
         return 0x05;                    /* an IOEB */
     case 0x70:
-        return vidc_hsync() ? 0x0F : 0x0E;      /* a TV-type monitor: ID with the sync on bit 0 */
+        if (arc.cfg.model == ARC_MODEL_A3010) {
+            return (vidc_hsync() != ((arc.ioeb_control & 4) != 0)) ? 0x0F : 0x0E;
+        }
+        return 0x0E;
+    case 0x78:                          /* 78 port 0, 7C port 1: switches to 0 V, bits 5-7 011 */
+        if (arc.cfg.model == ARC_MODEL_A3010) {
+            return (uint8_t)(0x60 | (~arc.joystick[(a >> 2) & 1] & 0x1F));
+        }
+        return 0xFF;
     default:
         return 0xFF;
     }
@@ -37,6 +58,7 @@ static void ioeb_write(uint32_t a, uint8_t v)
 {
     static const uint16_t khz[4] = { 24000, 25175, 36000, 24000 };
     if ((a & 0xF8) == 0x48) {
+        arc.ioeb_control = v & 0x0F;    /* 1-0 the VIDC's clock, 2 the sync's inversion */
         vidc_set_clock(khz[v & 3]);
     }
 }
@@ -305,6 +327,7 @@ void arc_reset(void)
     }
     arm2_reset(&arc.cpu);
     keyboard_reset();
+    arc.ioeb_control = 0;
     s_frame_start = arc_now();
     arc.run_until = NEVER;
     emudbg_rearm();
@@ -341,7 +364,7 @@ bool arc_init(const arc_config_t *cfg)
         arc.mclk = 25;
         fclk = 8;
     } else {
-        arc.tick_mhz = cfg->model == ARC_MODEL_A3020 ? 12 : 8;
+        arc.tick_mhz = cfg->model == ARC_MODEL_A440 ? 8 : 12;      /* the ARM250's 12 MHz */
         arc.mclk = 1;
     }
     arm2_bus_t bus = { .read = bus_read, .write = bus_write, .ctx = NULL };
@@ -357,11 +380,18 @@ bool arc_init(const arc_config_t *cfg)
     memset(cfg->ram, 0, cfg->ram_size);
     arc_reset();
 #if EMUDBG_ENABLED
-    s_dbg_cpu = (emudbg_cpu_t){ .name = arm3 ? "ARM3" : cfg->model == ARC_MODEL_A3020 ? "ARM250" : "ARM2",
+    s_dbg_cpu = (emudbg_cpu_t){ .name = arm3 ? "ARM3" : cfg->model != ARC_MODEL_A440 ? "ARM250" : "ARM2",
                                 .arch = &emudbg_arch_arm2, .core = &arc.cpu };
     emudbg_set_machine(&s_dbg_machine);
 #endif
     return true;
+}
+
+void arc_joystick(int port, uint8_t bits)
+{
+    if (port == 0 || port == 1) {
+        arc.joystick[port] = bits & 0x1F;
+    }
 }
 
 /* ---- State ---- */

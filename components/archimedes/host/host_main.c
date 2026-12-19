@@ -6,8 +6,9 @@
  * Environment:
  *   ARC_CMOS=<file>          the CMOS RAM (256 bytes), read and written back
  *                            (none yet: the OS's defaults; ARC_BLANKCMOS: zeros)
- *   ARC_MODEL=3020           an A3020/A4000 (ARM250, 82C711, IOEB); 5000 an A5000
- *                            (ARM3 at 25 MHz); else an A440 (ARC_ARM3=1: with an ARM3)
+ *   ARC_MODEL=3020           an A3020/A4000 (ARM250, 82C711, IOEB); 3010 an A3010
+ *                            (no IDE, joysticks); 5000 an A5000 (ARM3 at 25 MHz);
+ *                            else an A440 (ARC_ARM3=1: with an ARM3)
  *   ARC_FLOPPY0=, _FLOPPY1=  disc images (.adf, .adl, .img)
  *   ARC_HD=<image>           the A3020's IDE disc
  *   ARC_SCRIPT=<file>        lines "<frame> <command> ..." (not before the
@@ -21,7 +22,9 @@
  *                              where (the pointer on the picture),
  *                              peek <hex>, dump <hex> <n>, dis <hex> <n>,
  *                              load <hex> <file> (into memory as the CPU
- *                              sees it: a program for BASIC's CALL)
+ *                              sees it: a program for BASIC's CALL),
+ *                              joy <0|1> <hex> (the A3010's joystick: bit 0
+ *                              up, 1 down, 2 left, 3 right, 4 fire)
  *   ARC_WAV=<file>           write the sound
  *   ARC_TRACE=<hex pc>:<n>   print n instructions from when pc is reached (FFFFFFF:
  *                            anywhere), from frame ARC_TRACE_FRAME on
@@ -280,6 +283,12 @@ static void run_script(uint32_t frame)
             } else {
                 printf("host: frame %u no pointer\n", frame);
             }
+        } else if (!strcmp(l->cmd, "joy")) {
+            int port = 0;
+            unsigned bits = 0;
+            if (sscanf(l->arg, "%d %x", &port, &bits) == 2) {
+                arc_joystick(port, (uint8_t)bits);
+            }
         } else if (!strcmp(l->cmd, "load")) {
             /* a file into memory as the CPU sees it (logical addresses,
              * pages it may write in a privileged mode): a program to CALL
@@ -535,7 +544,8 @@ int main(int argc, char **argv)
 
     static arc_config_t cfg;
     const char *model = getenv("ARC_MODEL") ? getenv("ARC_MODEL") : "";
-    cfg.model = strstr(model, "3020") ? ARC_MODEL_A3020 : strstr(model, "5000") ? ARC_MODEL_A5000 : ARC_MODEL_A440;
+    cfg.model = strstr(model, "3020") ? ARC_MODEL_A3020 : strstr(model, "3010") ? ARC_MODEL_A3010 :
+                strstr(model, "5000") ? ARC_MODEL_A5000 : ARC_MODEL_A440;
     cfg.arm3 = getenv("ARC_ARM3") && atoi(getenv("ARC_ARM3"));
     size_t rom_size = 0;
     uint8_t *rom = load_file(argv[1], &rom_size, 4096);

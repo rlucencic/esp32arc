@@ -2,7 +2,8 @@
  * Between the Archimedes core's modules.
  *
  * Time: ticks of the memory clock since power-on (the ARM2's counter:
- * arc_now()): 8 MHz on the A440, 12 MHz on the A3020. A frame of
+ * arc_now()): 8 MHz on the A440, 12 MHz on the A3010 and A3020 (with an
+ * ARM3 a clock both its and the memory's divide). A frame of
  * run_frame() is 20 ms of them; inside it the CPU runs up to the next
  * event: the end of the VIDC's line, an IOC timer, a byte to or from the
  * keyboard, the disc controller.
@@ -33,8 +34,10 @@
 #define FRAME_TICKS         (arc.tick_mhz * 1000000u / ARC_FRAME_HZ)
 #define US(n)               ((uint64_t)(n) * arc.tick_mhz)     /* microseconds in ticks */
 
-/* The A3020's and A5000's I/O: the 82C711 (the A5000's 82C710), the IOEB */
+/* The A3010's, A3020's and A5000's I/O: the 82C711 (the A5000's 82C710), the IOEB */
 #define ARC_HAS_711         (arc.cfg.model != ARC_MODEL_A440)
+/* The 82C711's IDE wired to a connector (not on the A3010) */
+#define ARC_HAS_IDE         (ARC_HAS_711 && arc.cfg.model != ARC_MODEL_A3010)
 
 /* ---- arc.c: the machine ---- */
 
@@ -48,6 +51,8 @@ typedef struct {
     uint32_t frames;
     uint64_t run_until;                 /* the tick the CPU's run ends */
     uint32_t insns_last;                /* instructions in the last frame */
+    uint8_t joystick[2];                /* the A3010's: arc_joystick()'s bits */
+    uint8_t ioeb_control;               /* the IOEB's control register (bits 3-0) */
 } arc_machine_t;
 
 extern arc_machine_t arc;

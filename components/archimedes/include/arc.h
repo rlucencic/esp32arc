@@ -32,6 +32,8 @@ typedef enum {
     ARC_MODEL_A5000,                    /* A5000: ARM3 at 25 MHz (its cache), the memory at 12 MHz,
                                            the 82C710 (the A3020's 82C711 to RISC OS), the IOEB;
                                            only where the ARM2 core has the ARM3 (ARM2_ARM3) */
+    ARC_MODEL_A3010,                    /* A3010: the A3020 without its hard disc (the 82C711's IDE
+                                           not wired), with two joystick ports on the IOEB */
 } arc_model_t;
 
 /* The operating systems in ROM */
@@ -56,7 +58,8 @@ typedef struct {
     bool arm3;                          /* the A440 with an ARM3 at 25 MHz (an upgrade's), its
                                            memory at 8 MHz (ARM2_ARM3 builds; the A5000's always) */
     uint8_t *ram;                       /* ram_size bytes, 4 KB aligned */
-    uint32_t ram_size;                  /* 512 KB, 1, 2 or 4 MB */
+    uint32_t ram_size;                  /* 512 KB, 1, 2 or 4 MB (the A3010 1 MB and up, the A3020
+                                           and A5000 2 MB and up: RISC OS 3) */
     const uint8_t *rom;                 /* the OS ROM, 4 KB aligned */
     uint32_t rom_size;                  /* 512 KB (Arthur, RISC OS 2) or 2 MB (RISC OS 3) */
     uintptr_t *page_table;              /* ARM2_PAGES entries (64 KB), internal RAM if it fits */
@@ -126,6 +129,14 @@ void arc_pointer(int x, int y, uint8_t buttons);
 void arc_type(const char *text);
 bool arc_typing(void);
 
+/* The A3010's joysticks (port 0, 1; Atari-style, one button), held until
+ * the next call: bit 0 up, 1 down, 2 left, 3 right, 4 fire. The IOEB
+ * reads them at 0x3350078 and 0x335007C (active low, bits 5-7 011: RISC OS
+ * 3.11's Joystick module finds them by anything but FF there); the other
+ * models have none
+ */
+void arc_joystick(int port, uint8_t bits);
+
 /* ---- Floppy disks (.adf, .adl, .img) ---- */
 
 bool arc_floppy_insert(int drive, const char *path);
@@ -137,7 +148,8 @@ bool arc_floppy_create(const char *path, uint32_t bytes);
 bool arc_floppy_dirty(void);
 void arc_floppy_flush(void);
 
-/* ---- The A3020's IDE hard disc (.hdf: raw 512-byte sectors) ---- */
+/* ---- The A3020's and A5000's IDE hard disc (.hdf: raw 512-byte sectors; the A3010 has
+ * none) ---- */
 
 bool arc_hd_insert(const char *path);
 void arc_hd_eject(void);

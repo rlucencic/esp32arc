@@ -8,7 +8,9 @@ Two Archimedes, chosen on the setup screen (Model):
   monitor ID), RISC OS 3.11 only, 2 or 4 MB, an IDE hard disc image.
   The A5000 is deliberately not done on the board (the user's call: it
   would never reach full speed); the desktop has it since 2026-12-19
-  (sdlarc, "The ARM3" below).
+  (sdlarc, "The ARM3" below), and the A3010 ("The A3010" below; the
+  core's, which the board could have too: its setup screen doesn't offer
+  it yet).
 
 Bluetooth/USB keyboard and mouse, the touch screen as a touchpad,
 `.adf` disc images in two floppy drives (and `.hdf` in the IDE drive), an
@@ -135,9 +137,9 @@ memory wiring), and the ROMs' own code.
   rates tell the formats apart (500 kbps HD, 250/300 DD). IDE: IRQ B 3,
   CHS with 16 heads of 63 sectors, an image with the disc record ADFS
   wants (`hd_blank.c`: templates HForm 2.19 made, 40/81/162 cylinders).
-  IOEB: ID 5, the VIDC's clock (24, 25.175, 36 MHz), the monitor ID with
-  the sync (`vidc_hsync()`). IOC control lines C2-C4 read 1. CMOS C7
-  bits 7-6 the IDE discs.
+  IOEB: ID 5, the VIDC's clock (24, 25.175, 36 MHz), the monitor's lead
+  ID (a VGA monitor's here: see the lessons). IOC control lines C2-C4
+  read 1. CMOS C7 bits 7-6 the IDE discs.
 - `memc.c`: the page table (4 KB entries, `arm2.h`) built from the CAM:
   logical pages of the current size, protection levels (0 user rw, 1 user
   read, 2-3 none; OS mode loosens), ROM at 0x3800000 (slow: 450/325/200 ns
@@ -264,8 +266,38 @@ With the ARM2's DMA rule the A5000 had 14,184 (3.22); its cache off is the
 A3020 to the tick. The rest (7-11%) is likely the code: !SICK's compiler
 stores less, and every ARM3 write goes to memory (no write buffer).
 
+## The A3010 (sdlarc's TODO 1, 2026-12-19)
+
+`ARC_MODEL_A3010` (3: the settings' numbers stay): the A3020 without its
+hard disc (`ARC_HAS_IDE`: the 82C711's IDE ports read FF, writes go
+nowhere; no IDEDiscs in its CMOS defaults), 1 MB and up, and:
+- **Two joystick ports on the IOEB** (`arc_joystick()`): 0x3350078 port 0,
+  0x335007C port 1, the switches on bits 0-4 (up, down, left, right,
+  fire) active low, bits 7-5 011 (MAME's `aa310.cpp`; the A3010/A3020/
+  A4000 TRM). RISC OS 3.11's own Joystick module (0.02, 12 Mar 1992, in
+  ROM) writes FF to 0x3350078 and reads it back: anything but FF is the
+  hardware, so the other models (FF there) have no module.
+  `Joystick_Read` (&43F40): byte 0 y (&40 up, &C0 down), byte 1 x, bit 16
+  fire. Checked on the host (`joy` script lines) and in sdlarc through
+  SDL's virtual gamepads: &10040 for up and fire, &C0C0 down and left,
+  &4000 right.
+- **A TV's monitor lead**: ID0 the sync, the others high (the A3020's and
+  A5000's are a VGA monitor's, see the lessons): RISC OS 3.11 starts in
+  mode 12, 640 x 256 at 50 Hz.
+
 ## Lessons (each one cost a debugging session)
 
+- **The IOEB's monitor ID needs the sync inverted by its control
+  register's bit 2** (2026-12-19): RISC OS 3.11 reads the four ID lines
+  256 times with bit 2 of 0x3350048 set and clear (ROM &38219DC) to tell a
+  line on the sync from a high or low one, then looks the lead up (&3821BB0:
+  ID0 low with ID1 and ID2 high a VGA monitor, MonitorType 3, mode 27;
+  three more multisync and VGA leads; anything else a TV, mode 12). The
+  IOEB here gave the sync on ID0 without the inversion, which RISC OS took
+  as low: the A3020 and A5000 started as on a VGA monitor (640 x 480) by
+  accident, though the code meant a TV. They keep the VGA monitor now
+  deliberately (ID0 tied low: the same desktop, pictures and smoke tests
+  as before); the A3010 has the inversion and the TV.
 - **MEMC CAM writes use address bits 1-0**: the core passed word stores'
   addresses with them cleared; with 8-32 KB pages they carry physical page
   bits. RISC OS 3's self-test failed "MEMC CAM mapping" (blinking the
@@ -357,6 +389,11 @@ stores less, and every ARM3 write goes to memory (no write buffer).
   (~6 s, the Filer reading sprites); *Format of a blank disc, *CDir, *Save,
   *Free; a new blank disc is read and written; Lander runs (mode 13, 3.2
   MIPS); BASIC's SOUND plays (~260 Hz for pitch 53).
+- Host, the A3010: `ARC_MODEL=3010` (no disc needed), the script's `joy
+  <0|1> <hex>` holds a joystick (bit 0 up, 1 down, 2 left, 3 right, 4
+  fire). The A440, its ARM3 upgrade, the A3020 and the A5000 gave the
+  same status lines, pictures and hard disc bytes as before the A3010 and
+  the IOEB's control register (a boot, F12, BASIC, at frame 1425).
 - Host, the A5000: `ARC_MODEL=5000` (an ARM3; `ARC_ARM3=1` the A440's
   upgrade), with `ARC_HD` as the A3020 (without a disc both stop at
   "Initialising...": the CMOS's IDE disc is waited for); the status adds

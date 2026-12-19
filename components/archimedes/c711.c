@@ -698,7 +698,7 @@ uint32_t c711_read(uint32_t addr, bool byte)
         return c711.cfg[c711.cfg_index & 15];
     }
     if ((port & ~7u) == 0x1F0 || port == 0x3F6) {
-        return ide_read(port, byte);
+        return ARC_HAS_IDE ? ide_read(port, byte) : 0xFF;      /* (the A3010: no drive) */
     }
     if ((port & ~7u) == 0x3F0) {
         return fd_read((int)(port & 7));
@@ -740,7 +740,9 @@ void c711_write(uint32_t addr, uint32_t v, bool byte)
         return;
     }
     if ((port & ~7u) == 0x1F0 || port == 0x3F6) {
-        ide_write(port, (uint16_t)v, byte);
+        if (ARC_HAS_IDE) {
+            ide_write(port, (uint16_t)v, byte);
+        }
         return;
     }
     if ((port & ~7u) == 0x3F0) {
