@@ -12,6 +12,8 @@
  *                            A440 (ARC_ARM3=1: with an ARM3)
  *   ARC_FLOPPY0=, _FLOPPY1=  disc images (.adf, .adl, .img)
  *   ARC_HD=<image>           the A3020's IDE disc
+ *   ARC_SCSI_ROM=<file>      Acorn's SCSI card in podule slot 0 (its ROM: aka31.rom),
+ *   ARC_SCSI=<image>         and its disc (SCSI ID 0); ARC_PODLOG logs the card's accesses
  *   ARC_SCRIPT=<file>        lines "<frame> <command> ..." (not before the
  *                            text typed before them is in):
  *                              type <text> (\n Return), key <hex> 0|1,
@@ -628,9 +630,21 @@ int main(int argc, char **argv)
     if (getenv("ARC_MIX")) {
         s_mix_frame = atoi(getenv("ARC_MIX"));
     }
+    arc_podule_log = getenv("ARC_PODLOG") != NULL;
+    if (getenv("ARC_SCSI_ROM")) {
+        size_t n = 0;
+        cfg.scsi_rom = load_file(getenv("ARC_SCSI_ROM"), &n, 16);
+        cfg.scsi_rom_size = (uint32_t)n;
+        if (!cfg.scsi_rom) {
+            fprintf(stderr, "can't open %s\n", getenv("ARC_SCSI_ROM"));
+        }
+    }
     if (!arc_init(&cfg)) {
         fprintf(stderr, "init failed\n");
         return 1;
+    }
+    if (getenv("ARC_SCSI") && !arc_scsi_insert(getenv("ARC_SCSI"))) {
+        fprintf(stderr, "can't open %s\n", getenv("ARC_SCSI"));
     }
     arc_audio_enable(wav != NULL);
     if (getenv("ARC_HD") && !arc_hd_insert(getenv("ARC_HD"))) {
@@ -674,10 +688,11 @@ int main(int argc, char **argv)
     }
     arc_floppy_flush();
     arc_hd_flush();
-    for (int d = 0; d <= ARC_FLOPPIES; d++) {
+    arc_scsi_flush();
+    for (int d = 0; d <= ARC_FLOPPIES + 1; d++) {
         uint64_t free_bytes, size;
         if (space_count(d, &free_bytes, &size)) {
-            printf("host: %s %llu bytes free of %llu\n", d == 0 ? ":0" : d == 1 ? ":1" : "IDE",
+            printf("host: %s %llu bytes free of %llu\n", d == 0 ? ":0" : d == 1 ? ":1" : d == 2 ? "IDE" : "SCSI",
                    (unsigned long long)free_bytes, (unsigned long long)size);
         }
     }

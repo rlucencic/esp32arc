@@ -12,7 +12,8 @@ Two Archimedes, chosen on the setup screen (Model):
   below). All the later machines are the desktop's only (the user's call,
   2026-12-19): the ARM3 ones can't start on the board (no `ARM2_ARM3`),
   and the board's setup screen, console and settings don't offer the
-  A3010 (the A3020's speed; its code is in the core, unreachable there).
+  A3010 (the A3020's speed; its code is in the core, unreachable there),
+  nor the SCSI card (`ARC_PODULES`: compiled out).
 
 Bluetooth/USB keyboard and mouse, the touch screen as a touchpad,
 `.adf` disc images in two floppy drives (and `.hdf` in the IDE drive), an
@@ -107,6 +108,7 @@ pc,r14`, `90 ]`, `100 CALL c%`, `RUN`; a few lines per `T`), and read
 | `main/rom_store.c` | ROMs from their flash partitions, overridden by files in the SD card's `arc/roms/` holding that OS |
 | `main/settings.c` | NVS `arc` |
 | `components/archimedes/` | The machine, platform independent (`include/arc.h`) |
+| `components/archimedes/scsicard.c` | Acorn's SCSI expansion card in podule slot 0 and the backplane's interrupt registers: `ARC_PODULES` builds only (sdlarc, the host; the board's gets empty stubs) |
 | `components/archimedes/host/` | Host build for testing on the Mac (see Testing) |
 | `../esp32emu/components/arm2/` | The ARM2 core, its debugger adapter, disassembler, tests (`test/`) |
 | `roms/` | The OS ROMs (copyrighted, not distributed) |
@@ -322,7 +324,66 @@ nowhere; no IDEDiscs in its CMOS defaults), 1 MB and up, and:
   A5000's are a VGA monitor's, see the lessons): RISC OS 3.11 starts in
   mode 12, 640 x 256 at 50 Hz.
 
+## The A540's SCSI card (2026-12-19: the desktop's)
+
+`scsicard.c`, in `ARC_PODULES` builds (sdlarc, the host): Acorn's SCSI
+expansion card in podule slot 0 when `arc_config_t.scsi_rom` is given (its
+ROM, 32 or 64 KB: the AKA31's, SCSIFS 1.05, or the AKA32's and AKA35's,
+2.20; the user's copies from arcarc.nl in `roms/`), its disc at SCSI ID 0
+(`arc_scsi_insert()`: an `.hdf` as the IDE's, raw 512-byte blocks; a blank
+from `arc_hd_create()` works, named "IDEDisc4" by its template: `*NameDisc`
+renames it). From Arculator's `aka31.c` and `d71071l.c` and MAME's skeleton
+`scsi_acorn.cpp` (read, not copied); the WD33C93A (esp32emu's `wd33c93`,
+moved there from esp32sgi for this) and the disc (esp32emu's `scsi`):
+- IOC space (bank 4, the slot by bits 15-14), bytes: the ROM in 2 KB
+  pages (0x0000-0x1FFF), the interrupt status at 0x2000 (bits 0 the
+  card's, 1 the DMA's terminal count, 3 the WD33C93A's: the ROM's header
+  points RISC OS there, mask 0x0B; a write clears the terminal count's),
+  the page register at 0x3000 (bits 5-0 the page, 6 interrupts on, 7 the
+  WD33C93A held in reset: its release is the hardware reset).
+- MEMC space (addresses with bits 16, 17 and 21 clear; data on bits
+  16-31 written, as the IOC's), 16 bits: the card's 64 KB of RAM in 4 KB
+  pages, the WD33C93A at 0x2000/0x2004 (A0 is address bit 2), the
+  uPD71071 DMA controller at 0x3000- (its register: address bit 9, bits
+  4-2) as far as the driver uses it: channel 0 between the WD33C93A and the
+  RAM, counts, addresses, mode, mask; a count of n moves n + 1 bytes, then
+  the terminal count's interrupt and the channel masked (the driver
+  refills 4 KB halves of the RAM at each).
+- The backplane (bank 6): 0x3360000 the slots' interrupts by its mask,
+  0x3360004 the mask; IOC IRQ B 5. Only with a card fitted: without one
+  bank 6 reads 0 and podule space &FF as before (every machine without a
+  card the same to the picture, status and disc bytes).
+- RISC OS finds the card itself (`*Podules`: "Podule 0: SCSI expansion
+  card") and loads SCSIFS from it; SCSIFS counts its discs from CMOS &20
+  (`*Configure SCSIFSdiscs 1` writes &20 = 1 and &23 = &2A): the A540's
+  CMOS defaults have them (RISC OS 2 and 3), so a new A540's disc is on the
+  icon bar at once (":4" with no disc in). Checked on the host: RISC OS
+  3.11, `*CDir`, `*Cat`, a 200,000-byte file saved, the machine reset and
+  the file loaded back with the same checksum; in sdlarc a new blank disc.
+- Host: `ARC_SCSI_ROM=<rom>`, `ARC_SCSI=<image>`, `ARC_PODLOG` (the card's
+  accesses with their ticks).
+
 ## Lessons (each one cost a debugging session)
+
+- **Acorn's SCSI driver resets the WD33C93A over its own interrupt**
+  (2026-12-19): after holding the chip in reset (page register bit 7) it
+  writes the own ID and the Reset command 0.3 ms later without reading the
+  status, then waits for the auxiliary status to be exactly &80. The chip
+  (esp32sgi's, from the data sheet) ignored a command while INT was pending
+  (LCI), and the hardware reset leaves INT pending: &C0 forever, the boot
+  stuck in the driver's loop in the RMA (`ARC_PODLOG` showed it). The data
+  sheet says the host "should never" do that and that LCI is for a command
+  issued "just prior to or concurrent with" an interrupt; MAME and
+  Arculator take the command. esp32emu's chip now takes Reset over a
+  pending interrupt (clearing it); every other command still gets LCI.
+- **Its writes pad the last block a byte at a time through the data
+  register**: SCSIFS writes 391 blocks for a 200,000-byte file with the
+  transfer count at 200,000; the chip ends with &48 (the target still in
+  DATA OUT), and the driver sends the rest with single-byte Transfer Infos,
+  polling for DBR, its DMA channel masked and the control register still in
+  burst mode. The chip sent single bytes to the DMA channel and waited:
+  they go through the data register now in any mode (Arculator takes
+  single bytes in so).
 
 - **The IOEB's monitor ID needs the sync inverted by its control
   register's bit 2** (2026-12-19): RISC OS 3.11 reads the four ID lines
@@ -432,7 +493,7 @@ nowhere; no IDEDiscs in its CMOS defaults), 1 MB and up, and:
   same status lines, pictures and hard disc bytes as before the A3010 and
   the IOEB's control register (a boot, F12, BASIC, at frame 1425).
 - Host, the A540: `ARC_MODEL=540` with 4096, 8192 or 16384 KB (no disc
-  needed); the script's `cam` shows the pages each MEMC maps. Adding it
+  needed; `ARC_SCSI_ROM`/`ARC_SCSI` its SCSI card and disc); the script's `cam` shows the pages each MEMC maps. Adding it
   (the MEMCs, its clocks) left the A440, its ARM3, the A3020, the A5000
   and the A3010 the same to the picture, status line and disc bytes.
 - Host, the A5000: `ARC_MODEL=5000` (an ARM3; `ARC_ARM3=1` the A440's

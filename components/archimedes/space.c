@@ -11,7 +11,7 @@
 #include "arc_internal.h"
 #include "diskspace.h"
 
-#define DRIVES          (ARC_FLOPPIES + 1)
+#define DRIVES          (ARC_FLOPPIES + 2)     /* the floppies, the IDE disc, the SCSI card's */
 
 typedef struct {
     volatile bool known;
@@ -39,6 +39,14 @@ static bool hd_read(void *ctx, uint64_t offset, void *buf, uint32_t len)
     return ide_image_read(offset, buf, len);
 }
 
+#ifdef ARC_PODULES
+static bool scsi_read(void *ctx, uint64_t offset, void *buf, uint32_t len)
+{
+    (void)ctx;
+    return scsicard_image_read(offset, buf, len);
+}
+#endif
+
 bool space_count(int drive, uint64_t *free_bytes, uint64_t *size)
 {
     diskspace_t s;
@@ -53,6 +61,13 @@ bool space_count(int drive, uint64_t *free_bytes, uint64_t *size)
         if (arc_hd_path() == NULL || !diskspace_adfs(&d, &s)) {
             return false;
         }
+#ifdef ARC_PODULES
+    } else if (drive == ARC_FLOPPIES + 1) {
+        diskspace_disk_t d = { scsi_read, NULL, arc_scsi_size() };
+        if (arc_scsi_path() == NULL || !diskspace_adfs(&d, &s)) {
+            return false;
+        }
+#endif
     } else {
         return false;
     }
@@ -68,7 +83,11 @@ static uint32_t writes(int drive)
     }
     uint32_t reads, w;
     bool active;
-    arc_hd_status(&reads, &w, &active);
+    if (drive == ARC_FLOPPIES + 1) {
+        arc_scsi_status(&reads, &w, &active);
+    } else {
+        arc_hd_status(&reads, &w, &active);
+    }
     return w;
 }
 

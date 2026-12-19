@@ -158,6 +158,10 @@ void arc_cmos_defaults(arc_model_t model, arc_os_t os, uint8_t *cmos)
     if (model == ARC_MODEL_A3020 || model == ARC_MODEL_A5000) {
         cmos[0xC7] |= 0x40;             /* IDEDiscs 1 */
     }
+    if (model == ARC_MODEL_A540 && os != ARC_OS_ARTHUR) {
+        cmos[0x20] = 0x01;              /* its SCSI card's SCSIFS: SCSIFSdiscs 1 (&23 as *Configure leaves it) */
+        cmos[0x23] = 0x2A;
+    }
     if (os == ARC_OS_RISCOS3) {
         cmos[0x3F] = checksum(cmos);
     }

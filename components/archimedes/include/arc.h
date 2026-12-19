@@ -79,6 +79,10 @@ typedef struct {
                                            the frame as a display shows it (Poizone's scrolling
                                            message), at the emulation's cost (the desktop) */
     uint16_t cmos_year;                 /* the year now (for RISC OS's two year bytes) */
+    const uint8_t *scsi_rom;            /* Acorn's SCSI expansion card in podule slot 0 (its ROM,
+                                           32 or 64 KB: the AKA31's, AKA32's, AKA35's); NULL: none.
+                                           ARC_PODULES builds only (the desktop's) */
+    uint32_t scsi_rom_size;
 } arc_config_t;
 
 /* The ARM3's cache (zeros without one): on, and the share of its reads
@@ -170,6 +174,19 @@ bool arc_hd_dirty(void);
 void arc_hd_flush(void);
 void arc_hd_status(uint32_t *reads, uint32_t *writes, bool *active);
 
+/* ---- The SCSI card's disc (SCSI ID 0; .hdf as the IDE's: raw 512-byte
+ * blocks; arc_hd_create() makes blank ones). ARC_PODULES builds: the others
+ * have no card and take none ---- */
+
+bool arc_scsi_fitted(void);             /* a card in the machine running */
+bool arc_scsi_insert(const char *path);
+void arc_scsi_eject(void);
+const char *arc_scsi_path(void);
+uint64_t arc_scsi_size(void);
+bool arc_scsi_dirty(void);
+void arc_scsi_flush(void);
+void arc_scsi_status(uint32_t *reads, uint32_t *writes, bool *active);
+
 typedef struct {
     int light;                          /* the drive being read or written, -1 */
     uint32_t reads[ARC_FLOPPIES], writes[ARC_FLOPPIES];
@@ -180,7 +197,7 @@ void arc_floppy_status(arc_floppy_status_t *status);
 
 /* A disc's free space and size in bytes, as its filesystem counts them
  * (ADFS old or new map; DOS FAT on floppies): drives 0 and 1, ARC_FLOPPIES
- * the IDE disc. Worked out on the emulation's task once a second (when the
+ * the IDE disc, ARC_FLOPPIES + 1 the SCSI card's. Worked out on the emulation's task once a second (when the
  * disc went in, or a second after its last write); false while it isn't
  * known (no disc, no filesystem known here, not worked out yet).
  */

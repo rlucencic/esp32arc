@@ -75,6 +75,10 @@ static uint32_t io_read(uint32_t a)
         return (a & (1u << 21)) ? ioc_read(a) : 0xFF;
     case 1:
         return a3020 ? 0xFF : fdc_read((int)((a >> 2) & 3));
+#ifdef ARC_PODULES
+    case 4:
+        return podule_space() ? podule_ioc_read(a) : 0xFF;
+#endif
     case 5:
         if (a3020) {
             return ioeb_read(a);
@@ -84,7 +88,11 @@ static uint32_t io_read(uint32_t a)
         default: return 0xFF;
         }
     case 6:
+#ifdef ARC_PODULES
+        return podule_backplane_read(a);
+#else
         return 0;                       /* no podule interrupts */
+#endif
     default:
         return 0xFF;
     }
@@ -108,6 +116,16 @@ static void io_write(uint32_t a, uint8_t v)
             fdc_write((int)((a >> 2) & 3), v);
         }
         break;
+#ifdef ARC_PODULES
+    case 4:
+        if (podule_space()) {
+            podule_ioc_write(a, v);
+        }
+        break;
+    case 6:
+        podule_backplane_write(a, v);
+        break;
+#endif
     case 5:
         if (a3020) {
             ioeb_write(a, v);
@@ -162,6 +180,12 @@ static uint32_t bus_read(void *ctx, uint32_t addr, bool byte, bool *abort)
         arc.cpu.left -= IO_TICKS;
         return c711_read(addr & ~0x180000u, byte);
     }
+#ifdef ARC_PODULES
+    if (podule_space() && addr >= 0x3000000 && addr < 0x3400000 && !(addr & 0x230000)) {
+        arc.cpu.left -= IO_TICKS;       /* MEMC's podule space: a card's 16 bits */
+        return podule_memc_read(addr, byte);
+    }
+#endif
     if (addr < 0x3000000) {
         /* physical RAM, the first time after a reset */
         memc_latch_off();
@@ -196,6 +220,13 @@ static void bus_write(void *ctx, uint32_t addr, uint32_t v, bool byte, bool *abo
         }
         return;
     }
+#ifdef ARC_PODULES
+    if (podule_space() && addr >= 0x3000000 && addr < 0x3400000 && !(addr & 0x230000)) {
+        arc.cpu.left -= IO_TICKS;
+        podule_memc_write(addr, (uint16_t)(v >> 16), byte);   /* (bits 16-31, as the IOC's) */
+        return;
+    }
+#endif
     if (ARC_HAS_711 && c711_space(addr)) {
         arc.cpu.left -= IO_TICKS;
         c711_write(addr & ~0x180000u, v >> 16, byte);   /* written data on bits 16-31 */
@@ -235,6 +266,10 @@ static uint64_t other_events(void)
     if (e < t) t = e;
     e = ARC_HAS_711 ? c711_next_event() : fdc_next_event();
     if (e < t) t = e;
+#ifdef ARC_PODULES
+    e = podule_next_event();
+    if (e < t) t = e;
+#endif
     return t;
 }
 
@@ -282,6 +317,11 @@ void arc_run_frame(void)
         } else if (fdc_next_event() <= now) {
             fdc_event();
         }
+#ifdef ARC_PODULES
+        if (podule_next_event() <= now) {
+            podule_event();
+        }
+#endif
         s_other = other_events();
     }
     sound_run();
@@ -333,6 +373,9 @@ void arc_reset(void)
     }
     arm2_reset(&arc.cpu);
     keyboard_reset();
+#ifdef ARC_PODULES
+    podule_reset();
+#endif
     arc.ioeb_control = 0;
     s_frame_start = arc_now();
     arc.run_until = NEVER;
@@ -392,6 +435,13 @@ bool arc_init(const arc_config_t *cfg)
     (void)fclk;
 #endif
     memset(cfg->ram, 0, cfg->ram_size);
+#ifdef ARC_PODULES
+    podule_init();
+#else
+    if (cfg->scsi_rom) {
+        return false;                   /* (the desktop's: no podules here) */
+    }
+#endif
     arc_reset();
 #if EMUDBG_ENABLED
     s_dbg_cpu = (emudbg_cpu_t){ .name = arm3 ? "ARM3" : cfg->model != ARC_MODEL_A440 ? "ARM250" : "ARM2",

@@ -70,6 +70,24 @@ void arc_schedule(uint64_t t);
 /* The interrupt lines from the IOC */
 void arc_update_interrupts(void);
 
+/* ---- scsicard.c: podule slot 0's SCSI card and the backplane (ARC_PODULES) ---- */
+
+#ifdef ARC_PODULES
+bool podule_space(void);                /* a card fitted: the podule spaces are its */
+uint32_t podule_ioc_read(uint32_t a);   /* bank 4: the slot by bits 15-14 */
+void podule_ioc_write(uint32_t a, uint8_t v);
+uint32_t podule_memc_read(uint32_t a, bool byte);   /* MEMC's podule space (16 bits) */
+void podule_memc_write(uint32_t a, uint16_t v, bool byte);
+uint8_t podule_backplane_read(uint32_t a);          /* bank 6 */
+void podule_backplane_write(uint32_t a, uint8_t v);
+uint64_t podule_next_event(void);
+void podule_event(void);
+void podule_init(void);
+void podule_reset(void);
+bool scsicard_image_read(uint64_t offset, void *buf, uint32_t len);
+extern bool arc_podule_log;             /* host builds: log the SCSI card's accesses */
+#endif
+
 /* ---- memc.c: the MEMC1a ---- */
 
 /* Physical pages: four MEMCs' 128 (16 MB of 32 KB) where the machines with more than one are

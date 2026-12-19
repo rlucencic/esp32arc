@@ -13,6 +13,7 @@ idf_component_register(SRCS "arc.c"
                             "hd_blank.c"
                             "rom.c"
                             "space.c"
+                            "scsicard.c"
                        INCLUDE_DIRS "include"
                        PRIV_INCLUDE_DIRS "."
                        REQUIRES arm2
