@@ -6,6 +6,7 @@
  * zeros. Each template is runs of bytes at their offsets.
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "arc_internal.h"
 
@@ -288,12 +289,16 @@ bool arc_hd_create_named(const char *path, uint32_t bytes, const char *name)
         return false;
     }
     const template_t *t = find(bytes);
-    static uint8_t block[4096];
+    uint8_t *block = malloc(4096);
+    if (!block) {
+        fclose(f);
+        return false;
+    }
     size_t next = 0;                    /* the template's next run */
     bool ok = true;
-    for (uint32_t done = 0; ok && done < bytes; done += sizeof(block)) {
-        uint32_t n = bytes - done < sizeof(block) ? bytes - done : (uint32_t)sizeof(block);
-        memset(block, 0, sizeof(block));
+    for (uint32_t done = 0; ok && done < bytes; done += 4096) {
+        uint32_t n = bytes - done < 4096 ? bytes - done : 4096u;
+        memset(block, 0, 4096);
         while (t && next < t->run_count && t->runs[next].at < done + n) {
             const run_t *r = &t->runs[next];
             for (uint32_t k = 0; k < r->len; k++) {
@@ -317,6 +322,7 @@ bool arc_hd_create_named(const char *path, uint32_t bytes, const char *name)
         }
         ok = fwrite(block, 1, n, f) == n;
     }
+    free(block);
     return fclose(f) == 0 && ok;
 }
 
