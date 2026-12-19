@@ -6,7 +6,8 @@
  * Environment:
  *   ARC_CMOS=<file>          the CMOS RAM (256 bytes), read and written back
  *                            (none yet: the OS's defaults; ARC_BLANKCMOS: zeros)
- *   ARC_MODEL=3020           an A3020/A4000 (ARM250, 82C711, IOEB), else an A440
+ *   ARC_MODEL=3020           an A3020/A4000 (ARM250, 82C711, IOEB); 5000 an A5000
+ *                            (ARM3 at 25 MHz); else an A440 (ARC_ARM3=1: with an ARM3)
  *   ARC_FLOPPY0=, _FLOPPY1=  disc images (.adf, .adl, .img)
  *   ARC_HD=<image>           the A3020's IDE disc
  *   ARC_SCRIPT=<file>        lines "<frame> <command> ..." (not before the
@@ -18,7 +19,9 @@
  *                              eject <0|1>, reset, status (with the discs'
  *                              free space as the web page has it), regs,
  *                              where (the pointer on the picture),
- *                              peek <hex>, dump <hex> <n>, dis <hex> <n>
+ *                              peek <hex>, dump <hex> <n>, dis <hex> <n>,
+ *                              load <hex> <file> (into memory as the CPU
+ *                              sees it: a program for BASIC's CALL)
  *   ARC_WAV=<file>           write the sound
  *   ARC_TRACE=<hex pc>:<n>   print n instructions from when pc is reached (FFFFFFF:
  *                            anywhere), from frame ARC_TRACE_FRAME on
@@ -120,6 +123,15 @@ static void print_status(uint32_t frame)
            frame, (unsigned)s.pc, (unsigned)s.insns, s.width, s.height, s.bpp, s.hz100 / 100, s.hz100 % 100,
            s.dma_percent, s.sound_on ? "on" : "off", (unsigned)s.sample_rate, ioc.irqa, ioc.irqa_mask, ioc.irqb,
            ioc.irqb_mask, ioc.fiq, ioc.fiq_mask, (unsigned)memc.control);
+#ifdef ARM2_ARM3
+    if (arc.cpu.arm3) {
+        uint64_t all = arc.cpu.cache_hits + arc.cpu.cache_misses;
+        printf("host: frame %u ARM3 control %X cacheable %08X updateable %08X disruptive %08X, hits %.2f%% of %llu\n",
+               frame, (unsigned)arc.cpu.cp15[2], (unsigned)arc.cpu.cp15[3], (unsigned)arc.cpu.cp15[4],
+               (unsigned)arc.cpu.cp15[5], all ? 100.0 * (double)arc.cpu.cache_hits / (double)all : 0.0,
+               (unsigned long long)all);
+    }
+#endif
     /* the discs' free space as the web page has it */
     for (int d = 0; d <= ARC_FLOPPIES; d++) {
         uint64_t free_bytes, size;
@@ -129,6 +141,8 @@ static void print_status(uint32_t frame)
         }
     }
 }
+
+static uint8_t *load_file(const char *path, size_t *size, size_t align);
 
 /* ---- Script ---- */
 
@@ -266,6 +280,26 @@ static void run_script(uint32_t frame)
             } else {
                 printf("host: frame %u no pointer\n", frame);
             }
+        } else if (!strcmp(l->cmd, "load")) {
+            /* a file into memory as the CPU sees it (logical addresses,
+             * pages it may write in a privileged mode): a program to CALL
+             */
+            unsigned a = 0;
+            char path[512];
+            size_t n = 0;
+            uint8_t *data = sscanf(l->arg, "%x %511s", &a, path) == 2 ? load_file(path, &n, 16) : NULL;
+            size_t done = 0;
+            for (; data && done < n; done++) {
+                uint32_t at = (a + (uint32_t)done) & ARM2_ADDR_MASK;
+                uintptr_t e = arc.cfg.page_table[at >> ARM2_PAGE_SHIFT];
+                if (!(e & ARM2_PRIV_W)) {
+                    break;
+                }
+                ((uint8_t *)(e & ~(uintptr_t)0xFFF))[at & 0xFFF] = data[done];
+            }
+            printf("host: frame %u loaded %zu of %zu bytes at &%07X\n", frame, done, n, a);
+            free(data);
+            arm2_flush(&arc.cpu);
         } else if (!strcmp(l->cmd, "peek")) {
             unsigned a = (unsigned)strtoul(l->arg, NULL, 16);
             printf("host: frame %u &%07X = &%08X\n", frame, a, (unsigned)arc_peek32(a));
@@ -500,7 +534,9 @@ int main(int argc, char **argv)
     uint32_t ram_kb = argc > 4 ? (uint32_t)atoi(argv[4]) : 4096;
 
     static arc_config_t cfg;
-    cfg.model = getenv("ARC_MODEL") && strstr(getenv("ARC_MODEL"), "3020") ? ARC_MODEL_A3020 : ARC_MODEL_A440;
+    const char *model = getenv("ARC_MODEL") ? getenv("ARC_MODEL") : "";
+    cfg.model = strstr(model, "3020") ? ARC_MODEL_A3020 : strstr(model, "5000") ? ARC_MODEL_A5000 : ARC_MODEL_A440;
+    cfg.arm3 = getenv("ARC_ARM3") && atoi(getenv("ARC_ARM3"));
     size_t rom_size = 0;
     uint8_t *rom = load_file(argv[1], &rom_size, 4096);
     if (!rom) {

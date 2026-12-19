@@ -6,8 +6,9 @@ Two Archimedes, chosen on the setup screen (Model):
 - **A3020 / A4000**: ARM250 at 12 MHz (SWP), the 82C711 (floppy
   controller, IDE, serial and parallel ports), the IOEB (VIDC clocks,
   monitor ID), RISC OS 3.11 only, 2 or 4 MB, an IDE hard disc image.
-  The A5000 is deliberately not done (the user's call: it would never
-  reach full speed).
+  The A5000 is deliberately not done on the board (the user's call: it
+  would never reach full speed); the desktop has it since 2026-12-19
+  (sdlarc, "The ARM3" below).
 
 Bluetooth/USB keyboard and mouse, the touch screen as a touchpad,
 `.adf` disc images in two floppy drives (and `.hdf` in the IDE drive), an
@@ -218,6 +219,51 @@ cases), `diff.py N` against Unicorn (in a venv: `pip install unicorn`),
 `build/bench` (host MIPS for four loops; no guide to the board, see the
 lessons).
 
+## The ARM3 (sdlarc's TODO 1, 2026-12-19: the desktop's)
+
+The core has two more machines where esp32emu's ARM2 core is built with
+`ARM2_ARM3` (sdlarc, the host build; the board's isn't: `arc_init()`
+refuses them there):
+
+- **The A5000** (`ARC_MODEL_A5000`): an ARM3 at 25 MHz, the memory at 12
+  MHz (MEMC1a), the A3020's I/O (`ARC_HAS_711`: the 82C710 is the 82C711
+  to RISC OS, as in Arculator; the IOEB), RISC OS 3.11, 2 or 4 MB (8 would
+  need a second MEMC: not done), the IDE disc; CMOS key `cmos6` in sdlarc.
+- **The A440 with an ARM3** (`arc_config_t.arm3`, an upgrade's 25 MHz
+  over its 8 MHz memory).
+
+Time: `arc.tick_mhz` a clock both the core's and the memory's divide (25
+and 12 MHz: 300 ticks a microsecond, a core cycle 12 ticks, a memory cycle
+25; 25 and 8: 200, 8 and 25), `arc.mclk` a memory cycle's ticks (1 on the
+ARM2 machines): the ROM's speeds and the video's DMA in it. RISC OS 3.11
+finds the ARM3 (MRC p15's ID), sets its areas (cacheable FC007CFF:
+application space, the RMA, the ROM; disruptive F0000000: MEMC's CAM
+writes, which flush it) and turns the cache on (`*Cache` says "Cache on";
+97% of the reads hit at the desktop); RISC OS 2.00 and Arthur run on it
+with the cache off, as on a real upgraded machine without Acorn's ARM3
+module. The video's DMA stopped the CPU for its whole time a line (an
+ARM2 always needs the bus): with the cache on only the ARM3's own bus
+ticks wait, by the video's share of the line (`vidc.c`, `mem_ticks`).
+
+Measured with Dhrystone 2.1 (`tools/dhry/build.sh`: ARMv4 code without
+the ARM2's missing instructions, for BASIC's `CALL &40000`; the host's
+`load` script command; `tools/dhry/dhry.script`), 100,000 runs in Mode 15
+at 50 Hz (MonitorType TV in the CMOS: byte C5 81), against !SICK 1.22's on
+real machines (chrisacorns.computinghistory.org.uk/Performance.html,
+another compiler's code):
+
+| | Dhrystones/s | against the A440 | real | real against the A3000 |
+|---|---|---|---|---|
+| A440 (ARM2, 8 MHz) | 4,399 | 1 | A3000 4,728 | 1 |
+| A3020 (ARM250, 12 MHz) | 7,698 | 1.75 | (Mode 28 only) | |
+| A440 with an ARM3 | 14,992 | 3.41 | A310 with an ARM3 17,326 | 3.66 |
+| A5000 | 18,796 | 4.27 | 22,809 | 4.82 |
+| A5000, `*Cache Off` | 6,830 (VGA's Mode 15) | | | |
+
+With the ARM2's DMA rule the A5000 had 14,184 (3.22); its cache off is the
+A3020 to the tick. The rest (7-11%) is likely the code: !SICK's compiler
+stores less, and every ARM3 write goes to memory (no write buffer).
+
 ## Lessons (each one cost a debugging session)
 
 - **MEMC CAM writes use address bits 1-0**: the core passed word stores'
@@ -311,6 +357,11 @@ lessons).
   (~6 s, the Filer reading sprites); *Format of a blank disc, *CDir, *Save,
   *Free; a new blank disc is read and written; Lander runs (mode 13, 3.2
   MIPS); BASIC's SOUND plays (~260 Hz for pitch 53).
+- Host, the A5000: `ARC_MODEL=5000` (an ARM3; `ARC_ARM3=1` the A440's
+  upgrade), with `ARC_HD` as the A3020 (without a disc both stop at
+  "Initialising...": the CMOS's IDE disc is waited for); the status adds
+  the ARM3's registers and its hits; the script's `load <hex> <file>`
+  puts a file into memory as the CPU sees it (Dhrystone above).
 - Host, the A3020: `ARC_MODEL=3020`, `ARC_HD=<image>` (an `.hdf`), the
   CMOS from a run with IDE discs; `ARC_MIX=<frame>` gives the instruction
   mix from that frame on (Lander: 40% data processing with a register,

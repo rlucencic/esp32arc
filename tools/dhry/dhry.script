@@ -1,0 +1,9 @@
+1000 key 0c 1
+1002 key 0c 0
+1010 type echo\n
+1030 type basic\n
+1060 type HIMEM=&40000\n
+1080 type MODE 15\n
+1100 load 40000 DHRY.BIN
+1200 type CALL &40000\n
+4400 dump 40000 32

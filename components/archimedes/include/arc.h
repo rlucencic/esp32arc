@@ -29,6 +29,9 @@ typedef enum {
     ARC_MODEL_A440,                     /* A305, A310, A440: ARM2 at 8 MHz, WD1772 floppies */
     ARC_MODEL_A3020,                    /* A3020, A4000: ARM250 at 12 MHz, the 82C711 (floppies,
                                            IDE, serial, parallel), the IOEB */
+    ARC_MODEL_A5000,                    /* A5000: ARM3 at 25 MHz (its cache), the memory at 12 MHz,
+                                           the 82C710 (the A3020's 82C711 to RISC OS), the IOEB;
+                                           only where the ARM2 core has the ARM3 (ARM2_ARM3) */
 } arc_model_t;
 
 /* The operating systems in ROM */
@@ -50,6 +53,8 @@ void arc_cmos_defaults(arc_model_t model, arc_os_t os, uint8_t *cmos);
 
 typedef struct {
     arc_model_t model;
+    bool arm3;                          /* the A440 with an ARM3 at 25 MHz (an upgrade's), its
+                                           memory at 8 MHz (ARM2_ARM3 builds; the A5000's always) */
     uint8_t *ram;                       /* ram_size bytes, 4 KB aligned */
     uint32_t ram_size;                  /* 512 KB, 1, 2 or 4 MB */
     const uint8_t *rom;                 /* the OS ROM, 4 KB aligned */
@@ -66,6 +71,16 @@ typedef struct {
                                            message), at the emulation's cost (the desktop) */
     uint16_t cmos_year;                 /* the year now (for RISC OS's two year bytes) */
 } arc_config_t;
+
+/* The ARM3's cache (zeros without one): on, and the share of its reads
+ * that hit since the last call
+ */
+typedef struct {
+    bool cache_on;
+    double hit_percent;
+} arc_arm3_t;
+
+void arc_get_arm3(arc_arm3_t *a);
 
 /* Set up and cold reset (call again to start over with another config) */
 bool arc_init(const arc_config_t *cfg);

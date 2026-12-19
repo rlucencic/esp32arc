@@ -155,7 +155,7 @@ void arc_cmos_defaults(arc_model_t model, arc_os_t os, uint8_t *cmos)
     for (size_t i = 0; i < tables[os].n; i++) {
         cmos[tables[os].bytes[i].at] = tables[os].bytes[i].value;
     }
-    if (model == ARC_MODEL_A3020) {
+    if (model != ARC_MODEL_A440) {
         cmos[0xC7] |= 0x40;             /* IDEDiscs 1 */
     }
     if (os == ARC_OS_RISCOS3) {

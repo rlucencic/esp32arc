@@ -5,7 +5,7 @@ EMUDBG    := ../../../../esp32emu/components/emudbg
 DISKSPACE := ../../../../esp32emu/components/diskspace
 ARC       := ..
 BUILD     := build
-CFLAGS    := -O2 -g -Wall -Wextra -Wno-unused-parameter -DARM2_HOST_HOOK \
+CFLAGS    := -O2 -g -Wall -Wextra -Wno-unused-parameter -DARM2_HOST_HOOK -DARM2_ARM3 \
              -I$(ARC)/include -I$(ARC) -I$(ARM2)/include -I$(EMUDBG)/include \
              -I$(DISKSPACE)/include
 

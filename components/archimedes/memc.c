@@ -145,8 +145,8 @@ static void set_rom_speed(void)
     /* The high ROM's access time: 450, 325, 200 ns, 200 with 60 ns nibble mode */
     static const uint8_t n[4] = { 4, 3, 2, 2 }, s[4] = { 4, 3, 2, 1 };
     int speed = (memc.control >> 6) & 3;
-    memc.rom_n = n[speed];
-    memc.rom_s = s[speed];
+    memc.rom_n = (uint8_t)(n[speed] * arc.mclk);    /* (in ticks: an ARM3's a memory cycle 25) */
+    memc.rom_s = (uint8_t)(s[speed] * arc.mclk);
     arc.cpu.slow_n = memc.rom_n;
     arc.cpu.slow_s = memc.rom_s;
     arm2_flush(&arc.cpu);

@@ -104,7 +104,7 @@ uint8_t ioc_read(uint32_t addr)
         uint8_t v = ioc.control & 0x3C;
         v |= (ioc.control & 0x02);                          /* SCL */
         v |= (ioc.control & 0x01) && cmos_sda() ? 0x01 : 0; /* SDA: either side pulls it low */
-        if (arc.cfg.model == ARC_MODEL_A3020) {
+        if (ARC_HAS_711) {
             v |= 0x1C;                  /* C2 a high density drive, C3 no ID chip, C4 */
         } else {
             v = fdc_ready() ? v | 0x04 : v & ~0x04;

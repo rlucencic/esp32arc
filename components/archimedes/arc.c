@@ -47,7 +47,7 @@ static uint32_t io_read(uint32_t a)
     if (!(a & ((1u << 16) | (1u << 17) | (1u << 21)))) {
         return 0xFF;                    /* MEMC's podule space */
     }
-    bool a3020 = arc.cfg.model == ARC_MODEL_A3020;
+    bool a3020 = ARC_HAS_711;
     switch ((a >> 16) & 7) {
     case 0:
         return (a & (1u << 21)) ? ioc_read(a) : 0xFF;
@@ -74,7 +74,7 @@ static void io_write(uint32_t a, uint8_t v)
     if (!(a & ((1u << 16) | (1u << 17) | (1u << 21)))) {
         return;
     }
-    bool a3020 = arc.cfg.model == ARC_MODEL_A3020;
+    bool a3020 = ARC_HAS_711;
     switch ((a >> 16) & 7) {
     case 0:
         if (a & (1u << 21)) {
@@ -130,7 +130,7 @@ static uint32_t bus_read(void *ctx, uint32_t addr, bool byte, bool *abort)
         *abort = true;
         return 0;
     }
-    if (arc.cfg.model == ARC_MODEL_A3020 && c711_space(addr)) {
+    if (ARC_HAS_711 && c711_space(addr)) {
         arc.cpu.left -= IO_TICKS;
         return c711_read(addr & ~0x180000u, byte);
     }
@@ -168,7 +168,7 @@ static void bus_write(void *ctx, uint32_t addr, uint32_t v, bool byte, bool *abo
         }
         return;
     }
-    if (arc.cfg.model == ARC_MODEL_A3020 && c711_space(addr)) {
+    if (ARC_HAS_711 && c711_space(addr)) {
         arc.cpu.left -= IO_TICKS;
         c711_write(addr & ~0x180000u, v >> 16, byte);   /* written data on bits 16-31 */
     } else if (addr < 0x3400000) {
@@ -205,7 +205,7 @@ static uint64_t other_events(void)
     uint64_t t = ioc_next_event();
     uint64_t e = keyboard_next_event();
     if (e < t) t = e;
-    e = arc.cfg.model == ARC_MODEL_A3020 ? c711_next_event() : fdc_next_event();
+    e = ARC_HAS_711 ? c711_next_event() : fdc_next_event();
     if (e < t) t = e;
     return t;
 }
@@ -247,7 +247,7 @@ void arc_run_frame(void)
         if (keyboard_next_event() <= now) {
             keyboard_event();
         }
-        if (arc.cfg.model == ARC_MODEL_A3020) {
+        if (ARC_HAS_711) {
             if (c711_next_event() <= now) {
                 c711_event();
             }
@@ -300,7 +300,7 @@ void arc_reset(void)
     sound_reset();
     cmos_reset();
     fdc_reset();
-    if (arc.cfg.model == ARC_MODEL_A3020) {
+    if (ARC_HAS_711) {
         c711_reset();
     }
     arm2_reset(&arc.cpu);
@@ -318,22 +318,68 @@ bool arc_init(const arc_config_t *cfg)
     if ((cfg->ram_size & (cfg->ram_size - 1)) || (cfg->rom_size & (cfg->rom_size - 1))) {
         return false;                   /* powers of two: they wrap by masks */
     }
+    /* The ARM3: the A5000's, or the A440's upgrade. Its ticks a clock its
+     * core's (25 MHz) and the memory's (8, 12) both divide: a core cycle
+     * fclk of them, a memory cycle mclk
+     */
+    bool arm3 = cfg->model == ARC_MODEL_A5000 || (cfg->model == ARC_MODEL_A440 && cfg->arm3);
+#ifndef ARM2_ARM3
+    if (arm3) {
+        return false;                   /* (the desktop's: the ARM2 core without the ARM3) */
+    }
+#endif
     arc.cfg = *cfg;
+    arc.cfg.arm3 = arm3;
     arc.frames = 0;
-    arc.tick_mhz = cfg->model == ARC_MODEL_A3020 ? 12 : 8;
+    int fclk = 1;
+    if (cfg->model == ARC_MODEL_A5000) {
+        arc.tick_mhz = 300;             /* 25 MHz: 12 ticks, 12 MHz: 25 */
+        arc.mclk = 25;
+        fclk = 12;
+    } else if (arm3) {
+        arc.tick_mhz = 200;             /* 25 MHz: 8 ticks, 8 MHz: 25 */
+        arc.mclk = 25;
+        fclk = 8;
+    } else {
+        arc.tick_mhz = cfg->model == ARC_MODEL_A3020 ? 12 : 8;
+        arc.mclk = 1;
+    }
     arm2_bus_t bus = { .read = bus_read, .write = bus_write, .ctx = NULL };
-    arc.cpu.swp = cfg->model == ARC_MODEL_A3020;     /* the ARM250's SWP */
+    arc.cpu.swp = cfg->model != ARC_MODEL_A440 || arm3;     /* the ARM250's and ARM3's SWP */
     arm2_init(&arc.cpu, &bus, cfg->page_table);
+#ifdef ARM2_ARM3
+    if (!arm2_set_arm3(&arc.cpu, arm3, fclk, (int)arc.mclk)) {
+        return false;
+    }
+#else
+    (void)fclk;
+#endif
     memset(cfg->ram, 0, cfg->ram_size);
     arc_reset();
 #if EMUDBG_ENABLED
-    s_dbg_cpu = (emudbg_cpu_t){ .name = "ARM2", .arch = &emudbg_arch_arm2, .core = &arc.cpu };
+    s_dbg_cpu = (emudbg_cpu_t){ .name = arm3 ? "ARM3" : cfg->model == ARC_MODEL_A3020 ? "ARM250" : "ARM2",
+                                .arch = &emudbg_arch_arm2, .core = &arc.cpu };
     emudbg_set_machine(&s_dbg_machine);
 #endif
     return true;
 }
 
 /* ---- State ---- */
+
+void arc_get_arm3(arc_arm3_t *a)
+{
+    memset(a, 0, sizeof(*a));
+#ifdef ARM2_ARM3
+    static uint64_t hits, misses;
+    if (arc.cpu.arm3) {
+        uint64_t h = arc.cpu.cache_hits - hits, m = arc.cpu.cache_misses - misses;
+        hits = arc.cpu.cache_hits;
+        misses = arc.cpu.cache_misses;
+        a->cache_on = arc.cpu.cache_on;
+        a->hit_percent = h + m ? 100.0 * (double)h / (double)(h + m) : 0.0;
+    }
+#endif
+}
 
 void arc_get_status(arc_status_t *s)
 {

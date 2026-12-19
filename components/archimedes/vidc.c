@@ -478,7 +478,7 @@ void vidc_line_end(void)
         snapshot();
         /* The video's DMA: a quad-word (N + 3S) for each 16 bytes of a line */
         uint32_t bytes = (uint32_t)((RAW(0x90) - RAW(0x8C)) * 2) << vidc.bpp_log >> 3;
-        vidc.dma_ticks = memc.video_dma ? bytes / 16 * 5 : 0;
+        vidc.dma_ticks = memc.video_dma ? bytes / 16 * 5 * arc.mclk : 0;
     }
     if (vidc.line == vder) {
         vidc.display = false;
@@ -493,6 +493,20 @@ void vidc_line_end(void)
             lines_finish();
         }
     }
+#ifdef ARM2_ARM3
+    if (arc.cpu.cache_on) {
+        /* An ARM3 running from its cache doesn't wait for the video: its
+         * own bus accesses do, by the video's share of the line (all of
+         * it for one that kept the bus busy, as an ARM2)
+         */
+        uint32_t mem = arc.cpu.mem_ticks;
+        arc.cpu.mem_ticks = 0;
+        if (vidc.display && vidc.dma_ticks) {
+            uint32_t line = s_line_whole, dma = vidc.dma_ticks;
+            arc.cpu.ticks += (uint64_t)mem * dma / (line > dma ? line - dma : 1);
+        }
+    } else
+#endif
     if (vidc.display && vidc.dma_ticks) {
         /* the CPU waits while the video takes the bus: time it doesn't get */
         arc.cpu.ticks += vidc.dma_ticks;

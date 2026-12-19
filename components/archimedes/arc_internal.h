@@ -33,11 +33,17 @@
 #define FRAME_TICKS         (arc.tick_mhz * 1000000u / ARC_FRAME_HZ)
 #define US(n)               ((uint64_t)(n) * arc.tick_mhz)     /* microseconds in ticks */
 
+/* The A3020's and A5000's I/O: the 82C711 (the A5000's 82C710), the IOEB */
+#define ARC_HAS_711         (arc.cfg.model != ARC_MODEL_A440)
+
 /* ---- arc.c: the machine ---- */
 
 typedef struct {
     arc_config_t cfg;
-    uint32_t tick_mhz;                  /* the memory clock: 8 or 12 */
+    uint32_t tick_mhz;                  /* ticks a microsecond: the memory clock's 8 or 12 MHz; with
+                                           an ARM3 a clock both its and the memory's divide (25 and
+                                           8: 200, 25 and 12: 300) */
+    uint32_t mclk;                      /* a memory cycle's ticks: 1, an ARM3's 25 */
     arm2_t cpu;
     uint32_t frames;
     uint64_t run_until;                 /* the tick the CPU's run ends */
