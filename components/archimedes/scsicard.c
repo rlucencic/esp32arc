@@ -44,6 +44,7 @@
 bool arc_podule_log;                     /* host builds: log the card's accesses */
 
 #define CARD_SLOT       0
+#define ETH_SLOT        1
 #define PLOG(...)       do { if (arc_podule_log) { ARC_LOG(__VA_ARGS__); } } while (0)
 #define INT_CARD        0x01
 #define INT_TC          0x02
@@ -51,6 +52,32 @@ bool arc_podule_log;                     /* host builds: log the card's accesses
 #define PAGE_INTS       0x40
 #define PAGE_RESET      0x80
 #define SBIC_HZ         8000000u    /* the WD33C93A's CLK: the selection timeout counts it */
+
+/* EtherLan 500 (i-cubed EtherH, DP8390/NS8390) in podule slot 1 */
+#define ETH_MEM_SIZE        32768u
+#define ETHERH_CP_IE        0x01
+#define ETHERH_CP_IF        0x02
+#define ETHERH_CP_HEARTBEAT 0x04
+enum { DP_CR_STP = 0x01, DP_CR_STA = 0x02, DP_CR_TXP = 0x04 };
+enum { DP_ISR_PRX = 0x01, DP_ISR_PTX = 0x02, DP_ISR_OVW = 0x10, DP_ISR_RDC = 0x40, DP_ISR_RST = 0x80 };
+enum { DP_RCR_AB = 0x04, DP_RCR_AM = 0x08, DP_RCR_PRO = 0x10, DP_RCR_MON = 0x20 };
+
+static struct {
+    bool fitted;
+    const uint8_t *rom;
+    uint32_t rom_mask;
+    uint8_t builtin_rom[256];
+    uint8_t page;
+    uint8_t ctrl;                   /* ETHERH_CP_* */
+    uint8_t mac[6];
+    /* DP8390 / NS8390 state */
+    uint8_t cr, isr, imr, dcr, tcr, rcr, tsr, rsr, ncr;
+    uint8_t pstart, pstop, bnry, tpsr, curr;
+    uint16_t tbcr, rsar, rbcr, crda;
+    uint8_t par[6], mar[8], cntr[3];
+    uint8_t *mem;                   /* 32 KB packet buffer (pages 0x00..0x7F) */
+    uint32_t sent, received;
+} eth;
 
 typedef struct {
     uint16_t count_base, count;     /* the bytes less one */
@@ -86,14 +113,297 @@ static struct {
 
 /* ---- The interrupts ---- */
 
+static bool eth_irq_pending(void)
+{
+    return eth.fitted && (eth.isr & eth.imr & 0x7F) != 0;
+}
+
+static uint8_t backplane_irqs(void)
+{
+    uint8_t bits = 0;
+    if (card.fitted && (card.intstat & INT_CARD) && (card.page & PAGE_INTS)) {
+        bits |= (uint8_t)(1u << CARD_SLOT);
+    }
+    if (eth.fitted && (eth.ctrl & ETHERH_CP_IE) && eth_irq_pending()) {
+        bits |= (uint8_t)(1u << ETH_SLOT);
+    }
+    return (uint8_t)(bits & card.backplane_mask);
+}
+
 static void update(void)
 {
     card.intstat = (uint8_t)((card.intstat & INT_TC) | (card.sbic_int ? INT_SBIC : 0));
     if (card.intstat) {
         card.intstat |= INT_CARD;
     }
-    bool irq = (card.intstat & INT_CARD) && (card.page & PAGE_INTS) && (card.backplane_mask & (1u << CARD_SLOT));
-    ioc_irqb(IRQB_PODULE, irq);
+    ioc_irqb(IRQB_PODULE, backplane_irqs() != 0);
+}
+
+/* ---- EtherLan 500 (DP8390/NS8390) in podule slot 1 ---- */
+
+static void eth_build_rom(void)
+{
+    memset(eth.builtin_rom, 0, sizeof(eth.builtin_rom));
+    /* Acorn Expansion Card extended ECId header (16 bytes) */
+    eth.builtin_rom[0] = 0x00;      /* ECId: 8-bit podule, extended ID */
+    eth.builtin_rom[1] = 0x03;      /* flags: chunk directory + IRQ pointers */
+    eth.builtin_rom[2] = 0x00;
+    eth.builtin_rom[3] = 0xD4;      /* product 0x00D4: i-cubed EtherLan 500 */
+    eth.builtin_rom[4] = 0x00;
+    eth.builtin_rom[5] = 0x46;      /* manufacturer 0x0046: i-cubed */
+    eth.builtin_rom[6] = 0x00;
+    eth.builtin_rom[7] = 0x00;      /* country: UK */
+    eth.builtin_rom[8] = 0x00;      /* IRQ status pointer: IOC offset 0x2000 */
+    eth.builtin_rom[9] = 0x20;
+    eth.builtin_rom[10] = 0x00;
+    eth.builtin_rom[11] = ETHERH_CP_IF; /* IRQ status mask: bit 1 */
+    /* Chunk 0 at 0x10: description string (0xF5) with MAC address */
+    char desc[64];
+    int dlen = snprintf(desc, sizeof(desc), "EtherLan 500 (%02x:%02x:%02x:%02x:%02x:%02x)",
+                        eth.mac[0], eth.mac[1], eth.mac[2], eth.mac[3], eth.mac[4], eth.mac[5]) + 1;
+    eth.builtin_rom[0x10] = 0xF5;
+    eth.builtin_rom[0x11] = (uint8_t)dlen;
+    eth.builtin_rom[0x12] = (uint8_t)(dlen >> 8);
+    eth.builtin_rom[0x13] = 0x00;
+    eth.builtin_rom[0x14] = 0x20;   /* offset 0x20 */
+    eth.builtin_rom[0x18] = 0x00;   /* end of chunk directory */
+    memcpy(eth.builtin_rom + 0x20, desc, (size_t)dlen);
+}
+
+static bool eth_ring_valid(void)
+{
+    return eth.pstop <= (ETH_MEM_SIZE / 256u) && eth.pstart < eth.pstop;
+}
+
+static bool eth_multicast_ok(const uint8_t *dst)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    for (int i = 0; i < 6; i++) {
+        uint8_t b = dst[i];
+        for (int k = 0; k < 8; k++, b >>= 1) {
+            bool top = ((crc >> 31) ^ (b & 1)) != 0;
+            crc <<= 1;
+            if (top) {
+                crc ^= 0x04C11DB7u;
+            }
+        }
+    }
+    int idx = (int)(crc >> 26);
+    return ((eth.mar[idx >> 3] >> (idx & 7)) & 1) != 0;
+}
+
+static bool eth_accepted(const uint8_t *dst)
+{
+    if (eth.rcr & DP_RCR_PRO) {
+        return true;
+    }
+    if (dst[0] & 1) {
+        static const uint8_t bcast[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+        if (memcmp(dst, bcast, 6) == 0) {
+            return (eth.rcr & DP_RCR_AB) != 0;
+        }
+        return (eth.rcr & DP_RCR_AM) && eth_multicast_ok(dst);
+    }
+    return memcmp(dst, eth.par, 6) == 0;
+}
+
+static int eth_receive(const uint8_t *frame, int len)
+{
+    if (!eth.fitted || !eth.mem || (eth.cr & DP_CR_STP) || !(eth.cr & DP_CR_STA) ||
+        (eth.rcr & DP_RCR_MON) || !eth_ring_valid() || len < 6 || len > 1514) {
+        return 1;
+    }
+    if (!eth_accepted(frame)) {
+        return 1;
+    }
+    int n = len < 60 ? 60 : len;
+    int total = n + 4, pages = (total + 255) / 256;
+    int ring = eth.pstop - eth.pstart;
+    int used = (eth.curr - eth.bnry + ring) % ring;
+    if (pages >= ring - used) {
+        return 0;
+    }
+    uint8_t status = (uint8_t)(0x01 | ((frame[0] & 1) ? 0x20 : 0));
+    int next = eth.curr + pages;
+    if (next >= eth.pstop) {
+        next -= ring;
+    }
+    uint16_t a = (uint16_t)(eth.curr << 8);
+    uint8_t hdr[4] = { status, (uint8_t)next, (uint8_t)total, (uint8_t)(total >> 8) };
+    for (int i = 0; i < total; i++) {
+        eth.mem[a & (ETH_MEM_SIZE - 1)] = i < 4 ? hdr[i] : i - 4 < len ? frame[i - 4] : 0;
+        if (++a >= (uint16_t)(eth.pstop << 8)) {
+            a = (uint16_t)(eth.pstart << 8);
+        }
+    }
+    eth.curr = (uint8_t)next;
+    eth.rsr = status;
+    eth.isr |= DP_ISR_PRX;
+    eth.received++;
+    update();
+    return 1;
+}
+
+static void eth_transmit(void)
+{
+    uint8_t frame[1514];
+    int len = eth.tbcr > sizeof(frame) ? (int)sizeof(frame) : eth.tbcr;
+    for (int i = 0; i < len; i++) {
+        frame[i] = eth.mem[((uint32_t)(eth.tpsr << 8) + (uint32_t)i) & (ETH_MEM_SIZE - 1)];
+    }
+    if (eth.tcr & 0x06) {
+        eth_receive(frame, len);
+    } else if (len >= 14 && arc.cfg.net_send) {
+        arc.cfg.net_send(frame, len);
+        eth.sent++;
+    }
+    eth.tsr = 0x01;
+    eth.ncr = 0;
+    eth.cr &= (uint8_t)~DP_CR_TXP;
+    eth.isr |= DP_ISR_PTX;
+    update();
+}
+
+static void eth_dma_advance(void)
+{
+    eth.crda++;
+    if (eth_ring_valid() && eth.crda == (uint16_t)(eth.pstop << 8)) {
+        eth.crda = (uint16_t)(eth.pstart << 8);
+    }
+    if (eth.rbcr && --eth.rbcr == 0) {
+        eth.isr |= DP_ISR_RDC;
+        update();
+    }
+}
+
+static uint8_t eth_data_read8(void)
+{
+    uint8_t v = eth.mem ? eth.mem[eth.crda & (ETH_MEM_SIZE - 1)] : 0xFF;
+    eth_dma_advance();
+    return v;
+}
+
+static void eth_data_write8(uint8_t v)
+{
+    if (eth.mem) {
+        eth.mem[eth.crda & (ETH_MEM_SIZE - 1)] = v;
+    }
+    eth_dma_advance();
+}
+
+static uint8_t eth_dp_read(int r)
+{
+    if (r == 0) {
+        return eth.cr;
+    }
+    int page = eth.cr >> 6;
+    if (page == 0) {
+        switch (r) {
+        case 0x03: return eth.bnry;
+        case 0x04: return eth.tsr;
+        case 0x05: return eth.ncr;
+        case 0x07: return eth.isr;
+        case 0x08: return (uint8_t)eth.crda;
+        case 0x09: return (uint8_t)(eth.crda >> 8);
+        case 0x0C: return eth.rsr;
+        case 0x0D: case 0x0E: case 0x0F: return eth.cntr[r - 0x0D];
+        case 0x0A: case 0x0B: return 0xFF;
+        default: return 0;
+        }
+    }
+    if (page == 1) {
+        return r <= 6 ? eth.par[r - 1] : r == 7 ? eth.curr : eth.mar[r - 8];
+    }
+    if (page == 2) {
+        switch (r) {
+        case 0x01: return eth.pstart;
+        case 0x02: return eth.pstop;
+        case 0x04: return eth.tpsr;
+        case 0x0C: return (uint8_t)(eth.rcr | 0xC0);
+        case 0x0D: return (uint8_t)(eth.tcr | 0xE0);
+        case 0x0E: return (uint8_t)(eth.dcr | 0x80);
+        case 0x0F: return (uint8_t)(eth.imr | 0x80);
+        default: return 0;
+        }
+    }
+    return 0xFF;
+}
+
+static void eth_dp_write(int r, uint8_t v)
+{
+    if (r == 0) {
+        if (v & DP_CR_STP) {
+            eth.cr = (uint8_t)((eth.cr & ~DP_CR_STA) | DP_CR_STP);
+            eth.isr |= DP_ISR_RST;
+        } else if (v & DP_CR_STA) {
+            eth.cr = (uint8_t)((eth.cr & ~DP_CR_STP) | DP_CR_STA);
+            eth.isr &= (uint8_t)~DP_ISR_RST;
+        }
+        eth.cr = (uint8_t)((eth.cr & (DP_CR_STP | DP_CR_STA | DP_CR_TXP)) | (v & 0xF8));
+        int rd = (v >> 3) & 7;
+        if (rd == 1 || rd == 2) {
+            eth.crda = eth.rsar;
+            if (eth.rbcr == 0) {
+                eth.isr |= DP_ISR_RDC;
+            }
+        } else if (rd == 3 && eth.mem) {
+            eth.rsar = eth.crda = (uint16_t)(eth.bnry << 8);
+            eth.rbcr = (uint16_t)(eth.mem[(eth.crda + 2) & (ETH_MEM_SIZE - 1)] |
+                                  ((uint16_t)eth.mem[(eth.crda + 3) & (ETH_MEM_SIZE - 1)] << 8));
+        } else if (rd >= 4 && eth.rbcr == 0 && !(v & DP_CR_STP)) {
+            eth.isr |= DP_ISR_RDC;
+        }
+        if ((v & DP_CR_TXP) && (eth.cr & DP_CR_STA)) {
+            eth.cr |= DP_CR_TXP;
+            eth_transmit();
+        }
+        update();
+        return;
+    }
+    int page = eth.cr >> 6;
+    if (page == 0) {
+        switch (r) {
+        case 0x01: eth.pstart = v; break;
+        case 0x02: eth.pstop = v; break;
+        case 0x03: eth.bnry = v; break;
+        case 0x04: eth.tpsr = v; break;
+        case 0x05: eth.tbcr = (uint16_t)((eth.tbcr & 0xFF00) | v); break;
+        case 0x06: eth.tbcr = (uint16_t)((eth.tbcr & 0x00FF) | (uint16_t)v << 8); break;
+        case 0x07: eth.isr &= (uint8_t)~(v & 0x7F); update(); break;
+        case 0x08: eth.rsar = (uint16_t)((eth.rsar & 0xFF00) | v); eth.crda = eth.rsar; break;
+        case 0x09: eth.rsar = (uint16_t)((eth.rsar & 0x00FF) | (uint16_t)v << 8); eth.crda = eth.rsar; break;
+        case 0x0A: eth.rbcr = (uint16_t)((eth.rbcr & 0xFF00) | v); break;
+        case 0x0B: eth.rbcr = (uint16_t)((eth.rbcr & 0x00FF) | (uint16_t)v << 8); break;
+        case 0x0C: eth.rcr = v & 0x3F; break;
+        case 0x0D: eth.tcr = v & 0x1F; break;
+        case 0x0E: eth.dcr = v & 0x7F; break;
+        case 0x0F: eth.imr = v & 0x7F; update(); break;
+        }
+    } else if (page == 1) {
+        if (r <= 6) {
+            eth.par[r - 1] = v;
+        } else if (r == 7) {
+            eth.curr = v;
+        } else {
+            eth.mar[r - 8] = v;
+        }
+    }
+}
+
+bool arc_net_fitted(void)
+{
+    return eth.fitted;
+}
+
+int arc_net_receive(const uint8_t *frame, int len)
+{
+    return eth_receive(frame, len);
+}
+
+void arc_net_counts(uint32_t *sent, uint32_t *received)
+{
+    *sent = eth.sent;
+    *received = eth.received;
 }
 
 static void sbic_irq(void *ctx, bool on)
@@ -212,15 +522,29 @@ static uint8_t dma_read(uint32_t off)
 
 bool podule_space(void)
 {
-    return card.fitted;
+    return card.fitted || eth.fitted;
 }
 
 uint32_t podule_ioc_read(uint32_t a)
 {
-    if (((a >> 14) & 3) != CARD_SLOT || !card.fitted) {
+    uint32_t slot = (a >> 14) & 3;
+    uint32_t off = a & 0x3FFF;
+    if (slot == ETH_SLOT && eth.fitted) {
+        switch (off & 0x3000) {
+        case 0x0000: case 0x1000: {
+            uint32_t idx = ((off & 0x1FFC) >> 2) | ((uint32_t)(eth.page & 0x3F) << 11);
+            return eth.rom[idx & eth.rom_mask];
+        }
+        case 0x2000:
+            return (uint32_t)((eth.ctrl & ETHERH_CP_IE) | (eth_irq_pending() ? ETHERH_CP_IF : 0) |
+                              ETHERH_CP_HEARTBEAT);
+        default:
+            return 0xFF;
+        }
+    }
+    if (slot != CARD_SLOT || !card.fitted) {
         return 0xFF;                /* an empty slot */
     }
-    uint32_t off = a & 0x3FFF;
     switch (off & 0x3000) {
     case 0x0000: case 0x1000:
         return card.rom[(((off & 0x1FFC) >> 2) | (uint32_t)(card.page & 0x3F) << 11) & card.rom_mask];
@@ -233,7 +557,22 @@ uint32_t podule_ioc_read(uint32_t a)
 
 void podule_ioc_write(uint32_t a, uint8_t v)
 {
-    if (((a >> 14) & 3) != CARD_SLOT || !card.fitted) {
+    uint32_t slot = (a >> 14) & 3;
+    if (slot == ETH_SLOT && eth.fitted) {
+        switch (a & 0x3000) {
+        case 0x2000:
+            eth.ctrl = v;
+            update();
+            break;
+        case 0x3000:
+            eth.page = v & 0x3F;
+            break;
+        default:
+            break;
+        }
+        return;
+    }
+    if (slot != CARD_SLOT || !card.fitted) {
         return;
     }
     PLOG("card %llu IOC W %04X %02X", (unsigned long long)arc_now(), (unsigned)(a & 0x3FFF), v);
@@ -259,10 +598,25 @@ void podule_ioc_write(uint32_t a, uint8_t v)
 
 uint32_t podule_memc_read(uint32_t a, bool byte)
 {
-    if (((a >> 14) & 3) != CARD_SLOT || !card.fitted) {
+    uint32_t slot = (a >> 14) & 3;
+    uint32_t off = a & 0x3FFF;
+    if (slot == ETH_SLOT && eth.fitted) {
+        if ((off & 0x3000) == 0x1000) {         /* ETHERH500_DATAPORT (0x400 << 2) */
+            if (!byte || (eth.dcr & 1)) {
+                uint16_t lo = eth_data_read8();
+                uint16_t hi = eth_data_read8();
+                return (uint32_t)(lo | (hi << 8));
+            }
+            return eth_data_read8();
+        }
+        if ((off & 0x3FC0) == 0x0000) {         /* ETHERH500_NS8390 (0x000 << 2) */
+            return eth_dp_read((int)((off >> 2) & 0x0F));
+        }
         return 0xFFFF;
     }
-    uint32_t off = a & 0x3FFF;
+    if (slot != CARD_SLOT || !card.fitted) {
+        return 0xFFFF;
+    }
     if (!(off & 0x2000)) {
         uint32_t i = (((off & 0x1FFE) | (uint32_t)(card.page & 0x3F) << 13) >> 1) & 0xFFFF;
         if (byte) {
@@ -285,10 +639,26 @@ uint32_t podule_memc_read(uint32_t a, bool byte)
 
 void podule_memc_write(uint32_t a, uint16_t v, bool byte)
 {
-    if (((a >> 14) & 3) != CARD_SLOT || !card.fitted) {
+    uint32_t slot = (a >> 14) & 3;
+    uint32_t off = a & 0x3FFF;
+    if (slot == ETH_SLOT && eth.fitted) {
+        if ((off & 0x3000) == 0x1000) {         /* ETHERH500_DATAPORT */
+            if (!byte || (eth.dcr & 1)) {
+                eth_data_write8((uint8_t)v);
+                eth_data_write8((uint8_t)(v >> 8));
+            } else {
+                eth_data_write8((uint8_t)v);
+            }
+            return;
+        }
+        if ((off & 0x3FC0) == 0x0000) {         /* ETHERH500_NS8390 */
+            eth_dp_write((int)((off >> 2) & 0x0F), (uint8_t)v);
+        }
         return;
     }
-    uint32_t off = a & 0x3FFF;
+    if (slot != CARD_SLOT || !card.fitted) {
+        return;
+    }
     if (!(off & 0x2000)) {
         uint32_t i = (((off & 0x1FFE) | (uint32_t)(card.page & 0x3F) << 13) >> 1) & 0xFFFF;
         if (byte) {
@@ -314,13 +684,12 @@ void podule_memc_write(uint32_t a, uint16_t v, bool byte)
 
 uint8_t podule_backplane_read(uint32_t a)
 {
-    if (!card.fitted) {
+    if (!podule_space()) {
         return 0;                   /* (as before: no podule interrupts) */
     }
     switch (a & 0xFFFC) {
     case 0x0000:
-        return (uint8_t)(((card.intstat & INT_CARD) && (card.page & PAGE_INTS) ? 1u << CARD_SLOT : 0) &
-                         card.backplane_mask);
+        return backplane_irqs();
     case 0x0004:
         return card.backplane_mask;
     default:
@@ -330,7 +699,7 @@ uint8_t podule_backplane_read(uint32_t a)
 
 void podule_backplane_write(uint32_t a, uint8_t v)
 {
-    if (card.fitted && (a & 0xFFFC) == 0x0004) {
+    if (podule_space() && (a & 0xFFFC) == 0x0004) {
         card.backplane_mask = v;
         update();
     }
@@ -539,6 +908,36 @@ void podule_init(void)
     cfg.bus[0] = &card.disc;
     cfg.bus[4] = &card.cdrom;
     wd33c93_init(&card.sbic, &cfg);
+
+    /* Podule slot 1: i-cubed EtherLan 500 (EtherH, DP8390/NS8390) */
+    eth.fitted = arc.cfg.net_send != NULL;
+    if (eth.fitted) {
+        static const uint8_t default_mac[6] = { 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 };
+        bool zero = true;
+        for (int i = 0; i < 6; i++) {
+            if (arc.cfg.net_mac[i]) {
+                zero = false;
+            }
+        }
+        memcpy(eth.mac, zero ? default_mac : arc.cfg.net_mac, 6);
+        if (!eth.mem) {
+            eth.mem = arc_calloc(1, ETH_MEM_SIZE);
+            if (!eth.mem) {
+                eth.fitted = false;
+            }
+        }
+        if (eth.fitted) {
+            eth_build_rom();
+            if (arc.cfg.eth_rom != NULL && arc.cfg.eth_rom_size >= 256 &&
+                (arc.cfg.eth_rom_size & (arc.cfg.eth_rom_size - 1)) == 0) {
+                eth.rom = arc.cfg.eth_rom;
+                eth.rom_mask = arc.cfg.eth_rom_size - 1;
+            } else {
+                eth.rom = eth.builtin_rom;
+                eth.rom_mask = sizeof(eth.builtin_rom) - 1;
+            }
+        }
+    }
 }
 
 void podule_reset(void)
@@ -554,6 +953,23 @@ void podule_reset(void)
         scsi_bus_reset(&card.disc);
         scsi_bus_reset(&card.cdrom);
         wd33c93_reset(&card.sbic, arc_now());
+    }
+    if (eth.fitted) {
+        eth.page = 0;
+        eth.ctrl = 0;
+        eth.cr = 0x21;
+        eth.isr = DP_ISR_RST;
+        eth.imr = eth.dcr = eth.tcr = eth.rcr = eth.tsr = eth.rsr = eth.ncr = 0;
+        eth.pstart = eth.pstop = eth.bnry = eth.tpsr = eth.curr = 0;
+        eth.tbcr = eth.rsar = eth.rbcr = eth.crda = 0;
+        memcpy(eth.par, eth.mac, 6);
+        memset(eth.mar, 0, sizeof(eth.mar));
+        memset(eth.cntr, 0, sizeof(eth.cntr));
+        if (eth.mem) {
+            memset(eth.mem, 0, ETH_MEM_SIZE);
+        }
+    }
+    if (podule_space()) {
         update();
     }
 }
@@ -597,6 +1013,23 @@ void arc_cd_status(uint32_t *reads, bool *active)
 {
     *reads = 0;
     *active = false;
+}
+
+bool arc_net_fitted(void)
+{
+    return false;
+}
+
+int arc_net_receive(const uint8_t *frame, int len)
+{
+    (void)frame;
+    (void)len;
+    return 1;
+}
+
+void arc_net_counts(uint32_t *sent, uint32_t *received)
+{
+    *sent = *received = 0;
 }
 
 #endif

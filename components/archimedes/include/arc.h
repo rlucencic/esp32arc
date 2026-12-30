@@ -83,6 +83,11 @@ typedef struct {
                                            32 or 64 KB: the AKA31's, AKA32's, AKA35's); NULL: none.
                                            ARC_PODULES builds only (the desktop's) */
     uint32_t scsi_rom_size;
+    const uint8_t *eth_rom;             /* optional EtherH (EtherLan 500/600) podule ROM in slot 1;
+                                           NULL uses a built-in Acorn expansion card header */
+    uint32_t eth_rom_size;
+    void (*net_send)(const uint8_t *frame, int len); /* Ethernet podule TX callback (usernet); NULL: none */
+    uint8_t net_mac[6];                 /* Ethernet station MAC (all zero -> 52:54:00:12:34:56) */
 } arc_config_t;
 
 /* The ARM3's cache (zeros without one): on, and the share of its reads
@@ -196,6 +201,13 @@ void arc_cd_eject(void);
 const char *arc_cd_path(void);
 uint64_t arc_cd_size(void);
 void arc_cd_status(uint32_t *reads, bool *active);
+
+/* ---- Ethernet podule (i-cubed EtherLan 500 / EtherH in podule slot 1,
+ * DP8390/NS8390 backed by usernet; ARC_PODULES builds only) ---- */
+
+bool arc_net_fitted(void);
+int arc_net_receive(const uint8_t *frame, int len);
+void arc_net_counts(uint32_t *sent, uint32_t *received);
 
 typedef struct {
     int light;                          /* the drive being read or written, -1 */
