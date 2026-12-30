@@ -18,8 +18,12 @@
  * New 800 KB images come formatted (ADFS E, empty), others blank.
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef ARC_HAS_ZLIB
+#include <zlib.h>
+#endif
 #include "arc_internal.h"
 
 floppy_t floppies[ARC_FLOPPIES];
@@ -81,6 +85,366 @@ static bool geometry(floppy_t *d)
     return false;
 }
 
+static uint16_t le16(const uint8_t *p)
+{
+    return (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+#ifdef ARC_HAS_ZLIB
+static uint8_t *gzip_inflate(const uint8_t *src, size_t src_len, size_t *out_len)
+{
+    z_stream zs;
+    memset(&zs, 0, sizeof(zs));
+    if (inflateInit2(&zs, 16 + MAX_WBITS) != Z_OK) {
+        return NULL;
+    }
+    size_t cap = 256 * 1024;
+    uint8_t *out = arc_malloc(cap);
+    if (!out) {
+        inflateEnd(&zs);
+        return NULL;
+    }
+    zs.next_in = (Bytef *)src;
+    zs.avail_in = (uInt)src_len;
+    size_t used = 0;
+    for (;;) {
+        if (used >= cap) {
+            if (cap >= 8 * 1024 * 1024) {
+                free(out);
+                inflateEnd(&zs);
+                return NULL;
+            }
+            cap *= 2;
+            uint8_t *nb = realloc(out, cap);
+            if (!nb) {
+                free(out);
+                inflateEnd(&zs);
+                return NULL;
+            }
+            out = nb;
+        }
+        zs.next_out = out + used;
+        zs.avail_out = (uInt)(cap - used);
+        int rc = inflate(&zs, Z_NO_FLUSH);
+        used = zs.total_out;
+        if (rc == Z_STREAM_END) {
+            break;
+        }
+        if (rc != Z_OK) {
+            free(out);
+            inflateEnd(&zs);
+            return NULL;
+        }
+    }
+    inflateEnd(&zs);
+    *out_len = used;
+    return out;
+}
+#endif
+
+typedef struct {
+    uint8_t *buf;
+    int tracks, sides, spt, ssize, first;
+    int decoded;
+} mfm_sink_t;
+
+/* Decode MFM bitstream for one track/side (lsb_first=true for HFE, false for APD) */
+static void decode_mfm_track(const uint8_t *bits, uint32_t bit_count, bool lsb_first,
+                             int trk, int side, mfm_sink_t *sink)
+{
+    uint16_t shift = 0;
+    int syncs = 0;
+    int state = 0;              /* 0=seek, 1=mark, 2=idam(4), 3=data */
+    uint8_t id[4] = {0};
+    int id_pos = 0;
+    int cur_sec = -1, cur_ssize = 0;
+    int data_pos = 0;
+    uint8_t sec_buf[1024];
+    int bit_idx = 0;
+    uint8_t cur_byte = 0;
+    bool synced = false;
+
+    for (uint32_t i = 0; i < bit_count; i++) {
+        uint8_t b = bits[i >> 3];
+        uint8_t bit = lsb_first ? ((b >> (i & 7)) & 1) : ((b >> (7 - (i & 7))) & 1);
+        shift = (uint16_t)((shift << 1) | bit);
+        if (shift == 0x4489) {
+            syncs++;
+            bit_idx = 0;
+            cur_byte = 0;
+            synced = true;
+            state = 1;
+            continue;
+        }
+        if (!synced) {
+            continue;
+        }
+        bit_idx++;
+        if ((bit_idx & 1) == 0) {
+            cur_byte = (uint8_t)((cur_byte << 1) | bit);
+        }
+        if (bit_idx < 16) {
+            continue;
+        }
+        bit_idx = 0;
+        uint8_t val = cur_byte;
+        cur_byte = 0;
+        if (state == 1) {
+            if (val == 0xA1) {
+                syncs++;
+            } else if (val == 0xFE && syncs >= 2) {
+                state = 2;
+                id_pos = 0;
+                syncs = 0;
+            } else if ((val == 0xFB || val == 0xF8) && syncs >= 2 && cur_sec >= 0 && cur_ssize > 0 && cur_ssize <= 1024) {
+                state = 3;
+                data_pos = 0;
+                syncs = 0;
+            } else {
+                synced = false;
+                syncs = 0;
+                state = 0;
+            }
+        } else if (state == 2) {
+            id[id_pos++] = val;
+            if (id_pos == 4) {
+                int s = id[2];
+                int sz = 128 << (id[3] & 3);
+                if (sink->ssize == 0) {
+                    sink->ssize = sz;
+                    sink->first = (sz == 512) ? 1 : 0;
+                    sink->spt = sz == 1024 ? 5 : sz == 256 ? 16 : 9;
+                }
+                if (sz == sink->ssize) {
+                    int idx = s - sink->first;
+                    if (idx >= 0 && idx < 18) {
+                        if (idx + 1 > sink->spt) {
+                            sink->spt = idx + 1;
+                        }
+                        cur_sec = idx;
+                        cur_ssize = sz;
+                    }
+                }
+                synced = false;
+                state = 0;
+            }
+        } else if (state == 3) {
+            sec_buf[data_pos++] = val;
+            if (data_pos >= cur_ssize) {
+                if (sink->buf && trk < sink->tracks && side < sink->sides && cur_sec < sink->spt) {
+                    uint32_t off = ((uint32_t)(trk * sink->sides + side) * (uint32_t)sink->spt + (uint32_t)cur_sec) *
+                                   (uint32_t)sink->ssize;
+                    memcpy(sink->buf + off, sec_buf, (size_t)cur_ssize);
+                    sink->decoded++;
+                }
+                cur_sec = -1;
+                synced = false;
+                state = 0;
+            }
+        }
+    }
+}
+
+static bool load_hfe(floppy_t *d, const uint8_t *buf, size_t size)
+{
+    if (size < 1024 || (memcmp(buf, "HXCPICFE", 8) != 0 && memcmp(buf, "HXCHFEV3", 8) != 0)) {
+        return false;
+    }
+    int tracks = buf[9], sides = buf[10];
+    uint32_t lut_off = (uint32_t)le16(buf + 18) * 512u;
+    if (tracks < 1 || tracks > 84 || sides < 1 || sides > 2 || lut_off + (uint32_t)tracks * 4u > size) {
+        return false;
+    }
+    mfm_sink_t probe = { .tracks = tracks, .sides = sides };
+    /* Pass 1: probe geometry on first few tracks */
+    for (int t = 0; t < tracks && t < 4 && probe.ssize == 0; t++) {
+        uint32_t toff = (uint32_t)le16(buf + lut_off + t * 4) * 512u;
+        uint32_t tlen = le16(buf + lut_off + t * 4 + 2);
+        if (tlen < 512 || toff + tlen > size) continue;
+        uint32_t half = (tlen + 1) / 2;
+        uint8_t *sbuf = malloc(half);
+        if (!sbuf) return false;
+        for (int s = 0; s < sides; s++) {
+            uint32_t dst = 0;
+            for (uint32_t blk = 0; blk * 512 < tlen && dst < half; blk++) {
+                uint32_t src = toff + blk * 512 + (uint32_t)s * 256;
+                uint32_t n = half - dst < 256 ? half - dst : 256;
+                if (src + n <= size) {
+                    memcpy(sbuf + dst, buf + src, n);
+                    dst += n;
+                }
+            }
+            decode_mfm_track(sbuf, dst * 8, true, t, s, &probe);
+        }
+        free(sbuf);
+    }
+    if (probe.ssize == 0) {
+        return false;
+    }
+    uint32_t disc = (uint32_t)tracks * (uint32_t)sides * (uint32_t)probe.spt * (uint32_t)probe.ssize;
+    probe.buf = arc_calloc(1, disc);
+    if (!probe.buf) {
+        return false;
+    }
+    for (int t = 0; t < tracks; t++) {
+        uint32_t toff = (uint32_t)le16(buf + lut_off + t * 4) * 512u;
+        uint32_t tlen = le16(buf + lut_off + t * 4 + 2);
+        if (tlen < 512 || toff + tlen > size) continue;
+        uint32_t half = (tlen + 1) / 2;
+        uint8_t *sbuf = malloc(half);
+        if (!sbuf) {
+            free(probe.buf);
+            return false;
+        }
+        for (int s = 0; s < sides; s++) {
+            uint32_t dst = 0;
+            for (uint32_t blk = 0; blk * 512 < tlen && dst < half; blk++) {
+                uint32_t src = toff + blk * 512 + (uint32_t)s * 256;
+                uint32_t n = half - dst < 256 ? half - dst : 256;
+                if (src + n <= size) {
+                    memcpy(sbuf + dst, buf + src, n);
+                    dst += n;
+                }
+            }
+            decode_mfm_track(sbuf, dst * 8, true, t, s, &probe);
+        }
+        free(sbuf);
+    }
+    if (probe.decoded == 0) {
+        free(probe.buf);
+        return false;
+    }
+    d->data = probe.buf;
+    d->size = disc;
+    d->tracks = tracks;
+    d->sides = sides;
+    d->spt = probe.spt;
+    d->ssize = probe.ssize;
+    d->first = probe.first;
+    d->hd = (probe.spt >= 10 && probe.ssize == 1024) || (probe.spt >= 18 && probe.ssize == 512);
+    return true;
+}
+
+static bool load_apd(floppy_t *d, const uint8_t *buf, size_t size)
+{
+    if (size < 8 + 160 * 12 || memcmp(buf, "APDX0001", 8) != 0) {
+        return false;
+    }
+    mfm_sink_t sink = { .tracks = 80, .sides = 2 };
+    uint32_t pos = 8 + 160 * 12;
+    /* Pass 1: probe geometry */
+    for (int i = 0; i < 8 && pos < size && sink.ssize == 0; i++) {
+        uint32_t sd = le32(buf + 8 + i * 12);
+        uint32_t dd = le32(buf + 8 + i * 12 + 4);
+        uint32_t qd = le32(buf + 8 + i * 12 + 8);
+        uint32_t sd_b = (sd + 7) / 8, dd_b = (dd + 7) / 8, qd_b = (qd + 7) / 8;
+        if (pos + sd_b + dd_b + qd_b > size) break;
+        if (dd >= 1024) decode_mfm_track(buf + pos + sd_b, dd, false, i / 2, i & 1, &sink);
+        else if (qd >= 1024) decode_mfm_track(buf + pos + sd_b + dd_b, qd, false, i / 2, i & 1, &sink);
+        pos += sd_b + dd_b + qd_b;
+    }
+    if (sink.ssize == 0) {
+        return false;
+    }
+    uint32_t disc = (uint32_t)sink.tracks * (uint32_t)sink.sides * (uint32_t)sink.spt * (uint32_t)sink.ssize;
+    sink.buf = arc_calloc(1, disc);
+    if (!sink.buf) {
+        return false;
+    }
+    pos = 8 + 160 * 12;
+    for (int i = 0; i < 160 && pos < size; i++) {
+        uint32_t sd = le32(buf + 8 + i * 12);
+        uint32_t dd = le32(buf + 8 + i * 12 + 4);
+        uint32_t qd = le32(buf + 8 + i * 12 + 8);
+        uint32_t sd_b = (sd + 7) / 8, dd_b = (dd + 7) / 8, qd_b = (qd + 7) / 8;
+        if (pos + sd_b + dd_b + qd_b > size) break;
+        if (dd >= 1024) decode_mfm_track(buf + pos + sd_b, dd, false, i / 2, i & 1, &sink);
+        else if (qd >= 1024) decode_mfm_track(buf + pos + sd_b + dd_b, qd, false, i / 2, i & 1, &sink);
+        pos += sd_b + dd_b + qd_b;
+    }
+    if (sink.decoded == 0) {
+        free(sink.buf);
+        return false;
+    }
+    d->data = sink.buf;
+    d->size = disc;
+    d->tracks = sink.tracks;
+    d->sides = sink.sides;
+    d->spt = sink.spt;
+    d->ssize = sink.ssize;
+    d->first = sink.first;
+    d->hd = (sink.spt >= 10 && sink.ssize == 1024) || (sink.spt >= 18 && sink.ssize == 512);
+    return true;
+}
+
+static bool load_jfd(floppy_t *d, const uint8_t *buf, size_t size)
+{
+    if (size < 64 || memcmp(buf, "JFDI", 4) != 0) {
+        return false;
+    }
+    uint32_t trk_off = le32(buf + 20);
+    uint32_t sec_off = le32(buf + 24);
+    uint32_t dat_off = le32(buf + 28);
+    if (trk_off >= size || sec_off >= size || dat_off >= size) {
+        return false;
+    }
+    int tracks = 80, sides = 2, spt = 5, ssize = 1024, first = 0;
+    /* Probe first valid sector descriptor */
+    for (int t = 0; t < 160 && trk_off + (uint32_t)(t + 1) * 4 <= size; t++) {
+        uint32_t so = le32(buf + trk_off + t * 4);
+        if (so == 0xFFFFFFFFu || sec_off + so + 8 > size) continue;
+        const uint8_t *se = buf + sec_off + so;
+        if (se[0] != 0xFF) {
+            ssize = 128 << (se[3] & 3);
+            first = ssize == 512 ? 1 : 0;
+            spt = ssize == 1024 ? 5 : ssize == 256 ? 16 : 9;
+            break;
+        }
+    }
+    uint32_t disc = (uint32_t)tracks * (uint32_t)sides * (uint32_t)spt * (uint32_t)ssize;
+    uint8_t *img = arc_calloc(1, disc);
+    if (!img) {
+        return false;
+    }
+    int decoded = 0;
+    for (int t = 0; t < 160 && trk_off + (uint32_t)(t + 1) * 4 <= size; t++) {
+        uint32_t so = le32(buf + trk_off + t * 4);
+        if (so == 0xFFFFFFFFu) continue;
+        uint32_t p = sec_off + so;
+        while (p + 8 <= size && buf[p] != 0xFF) {
+            int trk = buf[p], side = buf[p + 1] & 1, sec = buf[p + 2];
+            int sz = 128 << (buf[p + 3] & 3);
+            uint32_t doff = le32(buf + p + 4);
+            if (trk < tracks && side < sides && sz == ssize && sec >= first && sec < first + spt &&
+                dat_off + doff + (uint32_t)sz <= size) {
+                uint32_t dst = ((uint32_t)(trk * sides + side) * (uint32_t)spt + (uint32_t)(sec - first)) *
+                               (uint32_t)ssize;
+                memcpy(img + dst, buf + dat_off + doff, (size_t)sz);
+                decoded++;
+            }
+            p += 8;
+        }
+    }
+    if (decoded == 0) {
+        free(img);
+        return false;
+    }
+    d->data = img;
+    d->size = disc;
+    d->tracks = tracks;
+    d->sides = sides;
+    d->spt = spt;
+    d->ssize = ssize;
+    d->first = first;
+    d->hd = false;
+    return true;
+}
+
 bool arc_floppy_insert(int drive, const char *path)
 {
     if (drive < 0 || drive >= ARC_FLOPPIES) {
@@ -100,7 +464,51 @@ bool arc_floppy_insert(int drive, const char *path)
     fseek(f, 0, SEEK_END);
     long size = ftell(f);
     fseek(f, 0, SEEK_SET);
-    if (size <= 0 || size > 2 * 1024 * 1024) {
+    if (size <= 0 || size > 4 * 1024 * 1024) {
+        fclose(f);
+        return false;
+    }
+    uint8_t magic[8] = {0};
+    size_t mgot = fread(magic, 1, sizeof(magic), f);
+    fseek(f, 0, SEEK_SET);
+    bool is_special = (mgot >= 8 && (memcmp(magic, "HXCPICFE", 8) == 0 || memcmp(magic, "HXCHFEV3", 8) == 0 ||
+                                     memcmp(magic, "APDX0001", 8) == 0 || memcmp(magic, "JFDI", 4) == 0)) ||
+                      (mgot >= 2 && magic[0] == 0x1F && magic[1] == 0x8B);
+    if (is_special) {
+        uint8_t *raw = arc_malloc((size_t)size);
+        if (!raw || fread(raw, 1, (size_t)size, f) != (size_t)size) {
+            free(raw);
+            fclose(f);
+            return false;
+        }
+        fclose(f);
+        uint8_t *work = raw;
+        size_t wsize = (size_t)size;
+#ifdef ARC_HAS_ZLIB
+        if (wsize >= 2 && raw[0] == 0x1F && raw[1] == 0x8B) {
+            work = gzip_inflate(raw, wsize, &wsize);
+            free(raw);
+            if (!work) {
+                return false;
+            }
+        }
+#endif
+        bool ok = load_hfe(d, work, wsize) || load_apd(d, work, wsize) || load_jfd(d, work, wsize);
+        free(work);
+        if (!ok) {
+            return false;
+        }
+        d->read_only = true;
+        d->changed = true;
+        snprintf(d->path, sizeof(d->path), "%s", path);
+        memset(d->dirty, 0, sizeof(d->dirty));
+        d->any_dirty = false;
+        ARC_LOG("drive %d: %s (protected image), %d tracks, %d sides, %d x %d, read only",
+                drive, path, d->tracks, d->sides, d->spt, d->ssize);
+        space_forget(drive);
+        return true;
+    }
+    if (size > 2 * 1024 * 1024) {
         fclose(f);
         return false;
     }
