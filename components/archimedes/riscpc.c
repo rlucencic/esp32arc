@@ -212,11 +212,14 @@ static void vidc20_write(riscpc_t *m, uint32_t v)
         m->border_rgb = v & 0x00FFFFFFu;
     } else if (reg >= 0x50u && reg < 0x80u) {
         m->cur_pal[(reg >> 4) - 4] = v & 0x00FFFFFFu;
+        m->sig++;
     } else if (reg >= 0x80u && reg < 0x90u) {
         m->h_reg[reg & 0x0Fu] = (uint16_t)(v & 0x3FFFu);
+        if ((reg & 0x0Fu) == 6) m->sig++;
         vidc20_recalc(m);
     } else if (reg >= 0x90u && reg < 0xA0u) {
         m->v_reg[reg & 0x0Fu] = (uint16_t)(v & 0x1FFFu);
+        if ((reg & 0x0Fu) == 6 || (reg & 0x0Fu) == 7) m->sig++;
         vidc20_recalc(m);
     } else if (reg == 0xB0u) {
         m->vidc_sfr = v & 0xFFFFu;
@@ -250,7 +253,7 @@ static uint32_t iomd_read(riscpc_t *m, uint32_t off)
         update_irqs(m);
         return b;
     }
-    case 0x008: return 0x80u | 0x10u | ((m->irqb_stat & IRQB_KBD_RX) ? 0x20u : 0u); /* KART: TXE, EN, RXF */
+    case 0x008: return 0x80u | 0x10u | 0x04u | ((m->irqb_stat & IRQB_KBD_RX) ? 0x20u : 0u); /* KART: TXE, EN, RX_PARITY_OK, RXF */
     case 0x00C: return 0x70u & ~(uint32_t)((m->mouse_btn & 1u ? 0x40u : 0u) |
                                            (m->mouse_btn & 2u ? 0x20u : 0u) |
                                            (m->mouse_btn & 4u ? 0x10u : 0u)); /* Mouse buttons (active low) */
@@ -410,6 +413,7 @@ static void phys_write32(void *ctx, uint32_t pa, uint32_t v)
     }
     if (pa >= 0x02000000u && pa < 0x02000000u + m->cfg.vram_size && m->cfg.vram) {
         le32_put(m->cfg.vram + (pa - 0x02000000u), v);
+        m->video_dirty = true;
         return;
     }
     if (pa >= 0x03200000u && pa < 0x03200200u) {
@@ -431,6 +435,7 @@ static void phys_write8(void *ctx, uint32_t pa, uint8_t v)
     }
     if (pa >= 0x02000000u && pa < 0x02000000u + m->cfg.vram_size && m->cfg.vram) {
         m->cfg.vram[pa - 0x02000000u] = v;
+        m->video_dirty = true;
         return;
     }
     if (pa >= 0x03200000u && pa < 0x03200200u) {
@@ -446,6 +451,7 @@ static uint8_t *phys_fast_page(void *ctx, uint32_t pa, bool write)
         return m->cfg.ram + (pa - 0x10000000u);
     }
     if (pa >= 0x02000000u && pa + 4096u <= 0x02000000u + m->cfg.vram_size && m->cfg.vram) {
+        if (write) m->video_dirty = true;
         return m->cfg.vram + (pa - 0x02000000u);
     }
     if (!write && pa < 0x00400000u && m->cfg.rom && m->cfg.rom_size) {
@@ -521,7 +527,16 @@ void riscpc_run_frame(riscpc_t *m)
     }
     m->irqa_stat |= IRQA_VSYNC;
     update_irqs(m);
+    if (m->video_dirty || (m->frames & 3u) == 0) {
+        m->video_dirty = false;
+        m->sig++;
+    }
     m->frames++;
+}
+
+uint32_t riscpc_screen_signature(const riscpc_t *m)
+{
+    return m->sig;
 }
 
 void riscpc_screen_mode(const riscpc_t *m, int *w, int *h, int *bpp)
@@ -533,24 +548,25 @@ void riscpc_screen_mode(const riscpc_t *m, int *w, int *h, int *bpp)
 
 void riscpc_cmos_defaults(uint8_t cmos[RISCPC_CMOS_SIZE])
 {
+    static const struct { uint8_t at, value; } s_def[] = {
+        { 0x12, 0x03 }, { 0x13, 0x14 }, { 0x15, 0x6F }, { 0x16, 0x40 },
+        { 0x41, 0xFE }, { 0x43, 0xEB }, { 0x45, 0x08 }, { 0x4A, 0x10 },
+        { 0x4B, 0x50 }, { 0x4C, 0x20 }, { 0x4D, 0x08 }, { 0x4E, 0x0A },
+        { 0x4F, 0x2C }, { 0x50, 0x80 }, { 0x51, 0x02 }, { 0x5C, 0x01 },
+        { 0xC0, 26   }, { 0xC1, 20   }, { 0xC4, 0x04 }, { 0xC5, 0xFD },
+        { 0xC6, 0x08 }, { 0xC7, 0x41 }, { 0xC8, 0xFF }, { 0xC9, 0x01 },
+        { 0xD4, 0xF0 }, { 0xF9, 0x0A }, { 0xFA, 0x01 },
+    };
     memset(cmos, 0, RISCPC_CMOS_SIZE);
-    /* Standard RiscPC RISC OS 3.5/3.6/3.7 CMOS defaults:
-     * MonitorType 3 (VGA), Mode 27 (640x480x16), WimpMode 27, Desktop auto-start,
-     * UK keyboard (1), 1 floppy drive, 1 IDE drive */
-    cmos[0x1C] = 0x01;              /* Country: UK */
-    cmos[0x1E] = 0x80;              /* Boot into Desktop (Language = Desktop) */
-    cmos[0x80] = 0x01;              /* Floppies = 1 */
-    cmos[0x8C] = 0x01;              /* MonitorType = 3 (in bits), Sync = Auto */
-    cmos[0xC3] = 27;                /* WimpMode = 27 (640x480 16 colours) */
-    cmos[0xC4] = 0x08;              /* WimpFlags */
-    cmos[0xDC] = 0x1B;              /* ScreenMode = 27 */
-    cmos[0xE6] = 0x18;              /* MonitorType 3 (bits 4:3) */
-    /* PCF8583 CMOS checksum at byte 0xEF: sum of bytes 0x40..0xEE + 0x10..0x3F + 1 */
-    uint32_t sum = 1;
-    for (int i = 0x10; i < 0xEF; i++) {
-        sum += cmos[i];
+    for (size_t i = 0; i < sizeof(s_def) / sizeof(s_def[0]); i++) {
+        cmos[s_def[i].at] = s_def[i].value;
     }
-    cmos[0xEF] = (uint8_t)(sum & 0xFFu);
+    /* RISC OS 3 checksum at byte 0x3F: 1 + sum of 0x10..0xFF excluding 0x3F */
+    unsigned sum = 1;
+    for (int i = 0x10; i < 0x100; i++) {
+        if (i != 0x3F) sum += cmos[i];
+    }
+    cmos[0x3F] = (uint8_t)sum;
 }
 
 void riscpc_ps2_key(riscpc_t *m, uint8_t scancode, bool extended, bool pressed)
@@ -625,6 +641,32 @@ void riscpc_render_line_rgb565(const riscpc_t *m, int y, uint16_t *dst)
     default:
         memset(dst, 0, (size_t)w * sizeof(uint16_t));
         break;
+    }
+
+    /* VIDC20 32-pixel-wide 2bpp hardware pointer overlay (HCSR, VCSR..VCER, cur_init) */
+    int cy0 = (int)m->v_reg[6] - (int)m->v_reg[3];
+    int cy1 = (int)m->v_reg[7] - (int)m->v_reg[3];
+    if (y >= cy0 && y < cy1 && m->cur_init) {
+        int cx = (int)m->h_reg[6] - (int)m->h_reg[3] - 6;
+        uint32_t cbase = m->cur_init;
+        const uint8_t *cmem = NULL;
+        uint32_t csize = 0;
+        if (cbase >= 0x02000000u && cbase < 0x02000000u + m->cfg.vram_size && m->cfg.vram) {
+            cmem = m->cfg.vram; csize = m->cfg.vram_size; cbase -= 0x02000000u;
+        } else if (cbase >= 0x10000000u && cbase < 0x10000000u + m->cfg.ram_size && m->cfg.ram) {
+            cmem = m->cfg.ram; csize = m->cfg.ram_size; cbase -= 0x10000000u;
+        }
+        uint32_t crow = cbase + (uint32_t)(y - cy0) * 8u;
+        if (cmem && crow + 8u <= csize) {
+            for (int px = 0; px < 32; px++) {
+                int sx = cx + px;
+                if (sx < 0 || sx >= w) continue;
+                uint8_t col = (cmem[crow + (uint32_t)(px >> 2)] >> ((px & 3) * 2)) & 3u;
+                if (col) {
+                    dst[sx] = rgb24_to_565(m->cur_pal[col]);
+                }
+            }
+        }
     }
 }
 

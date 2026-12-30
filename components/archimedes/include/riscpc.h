@@ -76,6 +76,7 @@ typedef struct {
     /* Derived display geometry */
     int width, height, bpp;
     uint32_t sig;
+    bool video_dirty;
     uint32_t frames;
 } riscpc_t;
 
@@ -83,6 +84,7 @@ void riscpc_init(riscpc_t *m, const riscpc_config_t *cfg);
 void riscpc_reset(riscpc_t *m);
 void riscpc_run_frame(riscpc_t *m);
 void riscpc_screen_mode(const riscpc_t *m, int *w, int *h, int *bpp);
+uint32_t riscpc_screen_signature(const riscpc_t *m);
 void riscpc_render_line_rgb565(const riscpc_t *m, int y, uint16_t *dst);
 void riscpc_cmos_defaults(uint8_t cmos[RISCPC_CMOS_SIZE]);
 void riscpc_ps2_key(riscpc_t *m, uint8_t scancode, bool extended, bool pressed);
