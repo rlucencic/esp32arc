@@ -688,6 +688,12 @@ void c711_reset(void)
     ide_reset();
 }
 
+void c711_set_smc665(void)
+{
+    c711.cfg[0x0D] = 0x65u; /* SMC FDC37C665GT Device ID */
+    c711.cfg[0x0E] = 0x02u; /* SMC FDC37C665GT Revision */
+}
+
 uint32_t c711_read(uint32_t addr, bool byte)
 {
     if (addr >= 0x3012000) {

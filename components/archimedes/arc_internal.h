@@ -277,6 +277,7 @@ void floppy_mark_dirty(floppy_t *d, int track, int side);
 /* ---- c711.c: the A3020's 82C711 (floppy controller, serial, parallel) ---- */
 
 void c711_reset(void);
+void c711_set_smc665(void);
 uint32_t c711_read(uint32_t addr, bool byte);       /* 0x3010000-0x302BFFF, speed bits off */
 void c711_write(uint32_t addr, uint32_t value, bool byte);
 uint64_t c711_next_event(void);

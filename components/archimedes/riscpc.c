@@ -329,23 +329,25 @@ static void vidc20_write(riscpc_t *m, uint32_t v)
 
 /* ---- IOMD Registers (0x03200000) ---- */
 
+static inline uint32_t kbd_odd_parity(uint8_t b)
+{
+    uint8_t x = (uint8_t)(b ^ (b >> 4));
+    x ^= (uint8_t)(x >> 2);
+    x ^= (uint8_t)(x >> 1);
+    return (x & 1u) ? 0u : 0x04u;
+}
+
 static uint32_t iomd_read(riscpc_t *m, uint32_t off)
 {
     switch (off & 0x1FCu) {
     case 0x000: return (m->io_ctrl & 0xFCu) | (m->i2c_scl ? 2u : 0u) | ((m->i2c_sda && m->i2c_sda_out) ? 1u : 0u);
     case 0x004: {
         uint8_t b = m->kbd_rx;
-        if (m->kbd_q_tail != m->kbd_q_head) {
-            m->kbd_rx = m->kbd_q[m->kbd_q_tail];
-            m->kbd_q_tail = (uint8_t)((m->kbd_q_tail + 1u) & 31u);
-            m->irqb_stat |= IRQB_KBD_RX;
-        } else {
-            m->irqb_stat &= (uint8_t)~IRQB_KBD_RX;
-        }
+        m->irqb_stat &= (uint8_t)~IRQB_KBD_RX;
         update_irqs(m);
         return b;
     }
-    case 0x008: return 0x80u | 0x10u | 0x04u | ((m->irqb_stat & IRQB_KBD_RX) ? 0x20u : 0u); /* KART: TXE, EN, RX_PARITY_OK, RXF */
+    case 0x008: return 0x80u | (m->kbd_ctrl & 0x08u) | kbd_odd_parity(m->kbd_rx) | 0x03u | ((m->irqb_stat & IRQB_KBD_RX) ? 0x20u : 0u);
     case 0x00C: return 0x70u & ~(uint32_t)((m->mouse_btn & 1u ? 0x40u : 0u) |
                                            (m->mouse_btn & 2u ? 0x20u : 0u) |
                                            (m->mouse_btn & 4u ? 0x10u : 0u)); /* Mouse buttons (active low) */
@@ -491,8 +493,12 @@ static void sync_superio_irqs(riscpc_t *m)
         ioc.irqa &= (uint8_t)~IRQA_FLOPPY_IDX;
         m->irqa_stat |= IRQA_FLOPPY_IDX;
     }
-    uint8_t irqb_mask = (uint8_t)(IRQB_HDD | IRQB_DISCCHG);
-    m->irqb_stat = (uint8_t)((m->irqb_stat & ~irqb_mask) | (ioc.irqb & irqb_mask));
+    /* On IOMD, IDE HDD is IRQB bit 1 (0x02, IRQ 9) instead of IOC's bit 3 (0x08) */
+    uint8_t mapped = 0;
+    if (ioc.irqb & IRQB_HDD)     mapped |= 0x02u;
+    if (ioc.irqb & IRQB_SERIAL)  mapped |= 0x04u;
+    if (ioc.irqb & IRQB_DISCCHG) mapped |= 0x10u;
+    m->irqb_stat = (uint8_t)((m->irqb_stat & ~0x16u) | mapped);
     m->fiq_stat = (uint8_t)((m->fiq_stat & ~FIQ_FDRQ) | (ioc.fiq & FIQ_FDRQ));
     update_irqs(m);
 }
@@ -500,8 +506,8 @@ static void sync_superio_irqs(riscpc_t *m)
 static void sync_superio(riscpc_t *m)
 {
     arc.cpu.ticks = now_ticks(m);
-    c711_event();
-    ide_event();
+    if (c711_next_event() <= arc.cpu.ticks) c711_event();
+    if (ide_next_event() <= arc.cpu.ticks) ide_event();
     sync_superio_irqs(m);
 }
 
@@ -681,6 +687,7 @@ void riscpc_reset(riscpc_t *m)
     arc.cpu.ticks = 0;
     ioc.irqa = ioc.irqb = ioc.fiq = 0;
     c711_reset();
+    c711_set_smc665();
     ide_reset();
     arm32_reset(&m->cpu);
     update_irqs(m);
@@ -806,6 +813,16 @@ void riscpc_render_line_rgb565(const riscpc_t *m, int y, uint16_t *dst)
 
     uint32_t stride = (uint32_t)w * (uint32_t)m->bpp / 8u;
     uint32_t row = base + (uint32_t)y * stride;
+    uint32_t mem_origin = (mem == m->cfg.vram) ? 0x02000000u : 0x10000000u;
+    if (m->vid_end > m->vid_start && m->vid_start >= mem_origin && m->vid_end < mem_origin + mem_size) {
+        uint32_t vstart = m->vid_start - mem_origin;
+        /* IOMD VEND is programmed to end_of_buffer - 128 (VRAM) or - 16 (DRAM) */
+        uint32_t vend = (m->vid_end - mem_origin) + ((mem == m->cfg.vram) ? 128u : 16u);
+        uint32_t vsize = vend - vstart;
+        if (vsize >= stride && row >= vend) {
+            row = vstart + ((row - vend) % vsize);
+        }
+    }
     if (row + stride > mem_size) {
         memset(dst, 0, (size_t)w * sizeof(uint16_t));
         return;

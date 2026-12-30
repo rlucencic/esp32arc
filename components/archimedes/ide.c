@@ -160,6 +160,11 @@ static bool master(void)
 /* The task file's address as a sector of the image, or -1 */
 static long lba(void)
 {
+    if (ide.select & 0x40) {
+        uint32_t n = (uint32_t)ide.sector | ((uint32_t)ide.cyl_lo << 8) |
+                     ((uint32_t)ide.cyl_hi << 16) | ((uint32_t)(ide.select & 15) << 24);
+        return n < ide.sectors ? (long)n : -1;
+    }
     int cyl = ide.cyl_lo | ide.cyl_hi << 8, head = ide.select & 15, sec = ide.sector;
     if (sec < 1 || sec > ide.spt || head >= ide.heads) {
         return -1;
@@ -170,6 +175,15 @@ static long lba(void)
 
 static void advance(void)
 {
+    if (ide.select & 0x40) {
+        uint32_t n = ((uint32_t)ide.sector | ((uint32_t)ide.cyl_lo << 8) |
+                      ((uint32_t)ide.cyl_hi << 16) | ((uint32_t)(ide.select & 15) << 24)) + 1u;
+        ide.sector = (uint8_t)n;
+        ide.cyl_lo = (uint8_t)(n >> 8);
+        ide.cyl_hi = (uint8_t)(n >> 16);
+        ide.select = (uint8_t)((ide.select & 0xF0) | ((n >> 24) & 15));
+        return;
+    }
     if (++ide.sector > ide.spt) {
         ide.sector = 1;
         uint8_t head = (uint8_t)((ide.select & 15) + 1);
