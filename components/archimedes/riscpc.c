@@ -1,0 +1,633 @@
+/*
+ * Acorn RiscPC 600 / 700 (ARM610 / ARM710 + IOMD + VIDC20) machine core.
+ * Desktop-only (ARC_RISCPC); not compiled on ESP32 boards.
+ */
+#ifdef ARC_RISCPC
+
+#include <string.h>
+#include "riscpc.h"
+
+/* IOMD IRQA bits */
+#define IRQA_PRINTER    0x01u
+#define IRQA_RII        0x02u
+#define IRQA_FLOPPY_IDX 0x04u
+#define IRQA_VSYNC      0x08u
+#define IRQA_POR        0x10u
+#define IRQA_TIMER0     0x20u
+#define IRQA_TIMER1     0x40u
+#define IRQA_FORCE      0x80u
+
+static inline uint16_t rgb24_to_565(uint32_t rgb)
+{
+    uint32_t r = rgb & 0xFFu;
+    uint32_t g = (rgb >> 8) & 0xFFu;
+    uint32_t b = (rgb >> 16) & 0xFFu;
+    return (uint16_t)(((r & 0xF8u) << 8) | ((g & 0xFCu) << 3) | (b >> 3));
+}
+
+static void update_irqs(riscpc_t *m)
+{
+    bool irq = ((m->irqa_stat & m->irqa_mask) != 0) ||
+               ((m->irqb_stat & m->irqb_mask) != 0) ||
+               ((m->dmairq_stat & m->dmairq_mask) != 0);
+    bool fiq = (m->fiq_stat & m->fiq_mask) != 0;
+    arm32_set_irq(&m->cpu, irq);
+    arm32_set_fiq(&m->cpu, fiq);
+}
+
+/* IOMD IRQB bits */
+#define IRQB_KBD_TX     0x40u
+#define IRQB_KBD_RX     0x80u
+
+static void kbd_push(riscpc_t *m, uint8_t b)
+{
+    uint8_t next = (uint8_t)((m->kbd_q_head + 1u) & 31u);
+    if (next != m->kbd_q_tail) {
+        m->kbd_q[m->kbd_q_head] = b;
+        m->kbd_q_head = next;
+    }
+    if (!(m->irqb_stat & IRQB_KBD_RX) && m->kbd_q_tail != m->kbd_q_head) {
+        m->kbd_rx = m->kbd_q[m->kbd_q_tail];
+        m->kbd_q_tail = (uint8_t)((m->kbd_q_tail + 1u) & 31u);
+        m->irqb_stat |= IRQB_KBD_RX;
+        update_irqs(m);
+    }
+}
+
+static void kbd_host_write(riscpc_t *m, uint8_t v)
+{
+    m->kbd_tx = v;
+    if (m->kbd_cmd_expect) {
+        m->kbd_cmd_expect = 0;
+        kbd_push(m, 0xFAu); /* ACK */
+        return;
+    }
+    switch (v) {
+    case 0xFFu: /* Reset */
+        kbd_push(m, 0xFAu);
+        kbd_push(m, 0xAAu);
+        break;
+    case 0xF2u: /* Read ID (MF2 AT keyboard) */
+        kbd_push(m, 0xFAu);
+        kbd_push(m, 0xABu);
+        kbd_push(m, 0x83u);
+        break;
+    case 0xEEu: /* Echo */
+        kbd_push(m, 0xEEu);
+        break;
+    case 0xEDu: /* Set LEDs */
+    case 0xF0u: /* Set scancode set */
+    case 0xF3u: /* Set typematic rate */
+        m->kbd_cmd_expect = 1;
+        kbd_push(m, 0xFAu);
+        break;
+    default:
+        kbd_push(m, 0xFAu);
+        break;
+    }
+}
+
+/* ---- PCF8583 I2C CMOS/RTC ---- */
+
+enum { I2C_IDLE, I2C_DEV, I2C_ADDR, I2C_WRITE, I2C_READ };
+
+static void i2c_write(riscpc_t *m, bool scl, bool sda)
+{
+    bool old_scl = m->i2c_scl, old_sda = m->i2c_sda;
+    m->i2c_scl = scl;
+    m->i2c_sda = sda;
+
+    if (old_scl && scl) {
+        if (old_sda && !sda) {
+            /* START */
+            m->i2c_state = I2C_DEV;
+            m->i2c_bit = 0;
+            m->i2c_byte = 0;
+            m->i2c_sda_out = true;
+            return;
+        }
+        if (!old_sda && sda) {
+            /* STOP */
+            m->i2c_state = I2C_IDLE;
+            m->i2c_sda_out = true;
+            return;
+        }
+    }
+
+    if (!old_scl && scl && m->i2c_state != I2C_IDLE) {
+        /* Rising edge of SCL */
+        if (m->i2c_state == I2C_READ) {
+            if (m->i2c_bit == 8) {
+                /* Master ACK/NACK */
+                if (!sda) {
+                    m->i2c_addr++;
+                    m->i2c_byte = m->cfg.cmos ? m->cfg.cmos[m->i2c_addr] : 0;
+                    m->i2c_bit = 0;
+                } else {
+                    m->i2c_state = I2C_IDLE;
+                }
+            } else {
+                m->i2c_bit++;
+            }
+        } else {
+            if (m->i2c_bit < 8) {
+                m->i2c_byte = (uint8_t)((m->i2c_byte << 1) | (sda ? 1 : 0));
+                m->i2c_bit++;
+            } else {
+                /* ACK cycle done */
+                m->i2c_bit = 0;
+                if (m->i2c_state == I2C_DEV) {
+                    if ((m->i2c_byte & 0xFEu) == 0xA0u) {
+                        m->i2c_read = (m->i2c_byte & 1u) != 0;
+                        if (m->i2c_read) {
+                            m->i2c_state = I2C_READ;
+                            m->i2c_byte = m->cfg.cmos ? m->cfg.cmos[m->i2c_addr] : 0;
+                        } else {
+                            m->i2c_state = I2C_ADDR;
+                        }
+                    } else {
+                        m->i2c_state = I2C_IDLE;
+                    }
+                } else if (m->i2c_state == I2C_ADDR) {
+                    m->i2c_addr = m->i2c_byte;
+                    m->i2c_state = I2C_WRITE;
+                } else if (m->i2c_state == I2C_WRITE) {
+                    if (m->cfg.cmos) {
+                        m->cfg.cmos[m->i2c_addr++] = m->i2c_byte;
+                        if (m->cfg.cmos_changed) m->cfg.cmos_changed();
+                    }
+                }
+                m->i2c_byte = 0;
+            }
+        }
+    } else if (old_scl && !scl && m->i2c_state != I2C_IDLE) {
+        /* Falling edge of SCL: drive SDA for ACK or READ data */
+        if (m->i2c_state == I2C_READ) {
+            if (m->i2c_bit < 8) {
+                m->i2c_sda_out = ((m->i2c_byte >> (7 - m->i2c_bit)) & 1u) != 0;
+            } else {
+                m->i2c_sda_out = true;
+            }
+        } else {
+            m->i2c_sda_out = (m->i2c_bit != 8);
+        }
+    }
+}
+
+/* ---- VIDC20 ---- */
+
+static void vidc20_recalc(riscpc_t *m)
+{
+    int hdsr = m->h_reg[3];
+    int hder = m->h_reg[4];
+    int vdsr = m->v_reg[3];
+    int vder = m->v_reg[4];
+    int w = hder > hdsr ? (hder - hdsr) : 0;
+    int h = vder > vdsr ? (vder - vdsr) : 0;
+    int depth_code = (int)((m->vidc_ctrl >> 5) & 7u);
+    static const int bpps[8] = { 1, 2, 4, 8, 16, 16, 32, 32 };
+    int bpp = bpps[depth_code];
+    if (w >= 160 && w <= RISCPC_MAX_W && h >= 120 && h <= RISCPC_MAX_H) {
+        if (w != m->width || h != m->height || bpp != m->bpp) {
+            m->width = w;
+            m->height = h;
+            m->bpp = bpp;
+            m->sig++;
+        }
+    }
+}
+
+static void vidc20_write(riscpc_t *m, uint32_t v)
+{
+    uint32_t reg = v >> 24;
+    if (reg < 0x10u) {
+        /* Palette data */
+        m->pal[m->pal_idx] = v & 0x00FFFFFFu;
+        m->pal565[m->pal_idx] = rgb24_to_565(v);
+        m->pal_idx++;
+        m->sig++;
+    } else if (reg < 0x20u) {
+        m->pal_idx = (uint8_t)(v & 0xFFu);
+    } else if (reg == 0x40u) {
+        m->border_rgb = v & 0x00FFFFFFu;
+    } else if (reg >= 0x50u && reg < 0x80u) {
+        m->cur_pal[(reg >> 4) - 4] = v & 0x00FFFFFFu;
+    } else if (reg >= 0x80u && reg < 0x90u) {
+        m->h_reg[reg & 0x0Fu] = (uint16_t)(v & 0x3FFFu);
+        vidc20_recalc(m);
+    } else if (reg >= 0x90u && reg < 0xA0u) {
+        m->v_reg[reg & 0x0Fu] = (uint16_t)(v & 0x1FFFu);
+        vidc20_recalc(m);
+    } else if (reg == 0xB0u) {
+        m->vidc_sfr = v & 0xFFFFu;
+    } else if (reg == 0xB1u) {
+        m->vidc_scr = v & 0xFFFFu;
+    } else if (reg == 0xC0u) {
+        m->vidc_ext = v & 0xFFFFFFu;
+    } else if (reg == 0xD0u) {
+        m->vidc_fsyn = v & 0xFFFFu;
+    } else if (reg == 0xE0u) {
+        m->vidc_ctrl = v & 0xFFFFFFu;
+        vidc20_recalc(m);
+    }
+}
+
+/* ---- IOMD Registers (0x03200000) ---- */
+
+static uint32_t iomd_read(riscpc_t *m, uint32_t off)
+{
+    switch (off & 0x1FCu) {
+    case 0x000: return (m->io_ctrl & 0xFCu) | (m->i2c_scl ? 2u : 0u) | ((m->i2c_sda && m->i2c_sda_out) ? 1u : 0u);
+    case 0x004: {
+        uint8_t b = m->kbd_rx;
+        if (m->kbd_q_tail != m->kbd_q_head) {
+            m->kbd_rx = m->kbd_q[m->kbd_q_tail];
+            m->kbd_q_tail = (uint8_t)((m->kbd_q_tail + 1u) & 31u);
+            m->irqb_stat |= IRQB_KBD_RX;
+        } else {
+            m->irqb_stat &= (uint8_t)~IRQB_KBD_RX;
+        }
+        update_irqs(m);
+        return b;
+    }
+    case 0x008: return 0x80u | 0x10u | ((m->irqb_stat & IRQB_KBD_RX) ? 0x20u : 0u); /* KART: TXE, EN, RXF */
+    case 0x00C: return 0x70u & ~(uint32_t)((m->mouse_btn & 1u ? 0x40u : 0u) |
+                                           (m->mouse_btn & 2u ? 0x20u : 0u) |
+                                           (m->mouse_btn & 4u ? 0x10u : 0u)); /* Mouse buttons (active low) */
+    case 0x010: return m->irqa_stat;
+    case 0x014: return m->irqa_stat & m->irqa_mask;
+    case 0x018: return m->irqa_mask;
+    case 0x020: return m->irqb_stat;
+    case 0x024: return m->irqb_stat & m->irqb_mask;
+    case 0x028: return m->irqb_mask;
+    case 0x030: return m->fiq_stat;
+    case 0x034: return m->fiq_stat & m->fiq_mask;
+    case 0x038: return m->fiq_mask;
+    case 0x040: return m->t0_read & 0xFFu;
+    case 0x044: return (m->t0_read >> 8) & 0xFFu;
+    case 0x050: return m->t1_read & 0xFFu;
+    case 0x054: return (m->t1_read >> 8) & 0xFFu;
+    case 0x080: return m->romcr0;
+    case 0x084: return m->romcr1;
+    case 0x088: return m->dramcr;
+    case 0x08C: return m->vrefcr;
+    case 0x094: return m->id_lo;            /* 0xE7 */
+    case 0x098: return m->id_hi;            /* 0xD4 */
+    case 0x09C: return m->version;          /* 0x00 */
+    case 0x0A0: return m->mouse_x;
+    case 0x0A4: return m->mouse_y;
+    case 0x0A8: return m->dmairq_stat;
+    case 0x0AC: return m->dmairq_stat & m->dmairq_mask;
+    case 0x0B0: return m->dmairq_mask;
+    case 0x1D0: return m->vid_cur;
+    case 0x1D4: return m->vid_end;
+    case 0x1D8: return m->vid_start;
+    case 0x1DC: return m->vid_init;
+    case 0x1E0: return m->vid_cr;
+    case 0x1C0: return m->cur_init;
+    case 0x180: return m->sd0_cura;
+    case 0x184: return m->sd0_enda;
+    case 0x188: return m->sd0_curb;
+    case 0x18C: return m->sd0_endb;
+    case 0x190: return m->sd0_cr;
+    case 0x194: return m->sd0_st;
+    default:    return 0;
+    }
+}
+
+static inline uint64_t now_ticks(const riscpc_t *m)
+{
+    int ran = m->slice_cycles - m->cpu.left;
+    return m->cpu.ticks + (uint64_t)(ran > 0 ? ran : 0);
+}
+
+static uint16_t timer_current(const riscpc_t *m, uint16_t latch, uint64_t base_tick)
+{
+    uint32_t period = (uint32_t)latch + 1u;
+    uint64_t elapsed = (now_ticks(m) - base_tick) / 15u; /* 30 MHz / 2 MHz = 15 */
+    uint32_t rem = (uint32_t)(elapsed % period);
+    return (uint16_t)(latch - rem);
+}
+
+static void iomd_write(riscpc_t *m, uint32_t off, uint32_t v)
+{
+    switch (off & 0x1FCu) {
+    case 0x000:
+        m->io_ctrl = (uint8_t)v;
+        i2c_write(m, (v & 2u) != 0, (v & 1u) != 0);
+        break;
+    case 0x004: kbd_host_write(m, (uint8_t)v); break;
+    case 0x008: m->kbd_ctrl = (uint8_t)v; m->irqb_stat |= IRQB_KBD_TX; update_irqs(m); break;
+    case 0x014: m->irqa_stat &= (uint8_t)~v; update_irqs(m); break;
+    case 0x018: m->irqa_mask = (uint8_t)v; update_irqs(m); break;
+    case 0x028: m->irqb_mask = (uint8_t)v; update_irqs(m); break;
+    case 0x038: m->fiq_mask = (uint8_t)v; update_irqs(m); break;
+    case 0x040: m->t0_latch = (uint16_t)((m->t0_latch & 0xFF00u) | (v & 0xFFu)); break;
+    case 0x044: m->t0_latch = (uint16_t)((m->t0_latch & 0x00FFu) | ((v & 0xFFu) << 8)); break;
+    case 0x048: m->t0_count = m->t0_latch; m->t0_base_tick = now_ticks(m); break;
+    case 0x04C: m->t0_read = timer_current(m, m->t0_latch, m->t0_base_tick); break;
+    case 0x050: m->t1_latch = (uint16_t)((m->t1_latch & 0xFF00u) | (v & 0xFFu)); break;
+    case 0x054: m->t1_latch = (uint16_t)((m->t1_latch & 0x00FFu) | ((v & 0xFFu) << 8)); break;
+    case 0x058: m->t1_count = m->t1_latch; m->t1_base_tick = now_ticks(m); break;
+    case 0x05C: m->t1_read = timer_current(m, m->t1_latch, m->t1_base_tick); break;
+    case 0x080: m->romcr0 = (uint8_t)v; break;
+    case 0x084: m->romcr1 = (uint8_t)v; break;
+    case 0x088: m->dramcr = (uint8_t)v; break;
+    case 0x08C: m->vrefcr = (uint8_t)v; break;
+    case 0x0B0: m->dmairq_mask = (uint8_t)v; update_irqs(m); break;
+    case 0x1D0: m->vid_cur = v & 0x1FFFFFFCu; break;
+    case 0x1D4: m->vid_end = v & 0x1FFFFFFCu; break;
+    case 0x1D8: m->vid_start = v & 0x1FFFFFFCu; break;
+    case 0x1DC: m->vid_init = v & 0x1FFFFFFCu; m->sig++; break;
+    case 0x1E0: m->vid_cr = v; break;
+    case 0x1C0: m->cur_init = v & 0x1FFFFFFCu; break;
+    case 0x180: m->sd0_cura = v; break;
+    case 0x184: m->sd0_enda = v; break;
+    case 0x188: m->sd0_curb = v; break;
+    case 0x18C: m->sd0_endb = v; break;
+    case 0x190: m->sd0_cr = v; break;
+    default: break;
+    }
+}
+
+/* ---- Physical Memory Bus ---- */
+
+static inline uint32_t le32_get(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline void le32_put(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+static uint32_t phys_read32(void *ctx, uint32_t pa)
+{
+    riscpc_t *m = ctx;
+    if (pa < 0x00400000u && m->cfg.rom && m->cfg.rom_size) {
+        return le32_get(m->cfg.rom + (pa & (m->cfg.rom_size - 1u)));
+    }
+    if (pa >= 0x02000000u && pa < 0x02000000u + m->cfg.vram_size && m->cfg.vram) {
+        return le32_get(m->cfg.vram + (pa - 0x02000000u));
+    }
+    if (pa >= 0x10000000u && pa < 0x10000000u + m->cfg.ram_size && m->cfg.ram) {
+        return le32_get(m->cfg.ram + (pa - 0x10000000u));
+    }
+    if (pa >= 0x03200000u && pa < 0x03200200u) {
+        return iomd_read(m, pa - 0x03200000u);
+    }
+    return 0xFFFFFFFFu;
+}
+
+static uint8_t phys_read8(void *ctx, uint32_t pa)
+{
+    riscpc_t *m = ctx;
+    if (pa < 0x00400000u && m->cfg.rom && m->cfg.rom_size) {
+        return m->cfg.rom[pa & (m->cfg.rom_size - 1u)];
+    }
+    if (pa >= 0x02000000u && pa < 0x02000000u + m->cfg.vram_size && m->cfg.vram) {
+        return m->cfg.vram[pa - 0x02000000u];
+    }
+    if (pa >= 0x10000000u && pa < 0x10000000u + m->cfg.ram_size && m->cfg.ram) {
+        return m->cfg.ram[pa - 0x10000000u];
+    }
+    if (pa >= 0x03200000u && pa < 0x03200200u) {
+        return (uint8_t)iomd_read(m, pa - 0x03200000u);
+    }
+    return 0xFFu;
+}
+
+static void phys_write32(void *ctx, uint32_t pa, uint32_t v)
+{
+    riscpc_t *m = ctx;
+    if (pa >= 0x10000000u && pa < 0x10000000u + m->cfg.ram_size && m->cfg.ram) {
+        le32_put(m->cfg.ram + (pa - 0x10000000u), v);
+        return;
+    }
+    if (pa >= 0x02000000u && pa < 0x02000000u + m->cfg.vram_size && m->cfg.vram) {
+        le32_put(m->cfg.vram + (pa - 0x02000000u), v);
+        return;
+    }
+    if (pa >= 0x03200000u && pa < 0x03200200u) {
+        iomd_write(m, pa - 0x03200000u, v);
+        return;
+    }
+    if (pa >= 0x03400000u && pa < 0x03600000u) {
+        vidc20_write(m, v);
+        return;
+    }
+}
+
+static void phys_write8(void *ctx, uint32_t pa, uint8_t v)
+{
+    riscpc_t *m = ctx;
+    if (pa >= 0x10000000u && pa < 0x10000000u + m->cfg.ram_size && m->cfg.ram) {
+        m->cfg.ram[pa - 0x10000000u] = v;
+        return;
+    }
+    if (pa >= 0x02000000u && pa < 0x02000000u + m->cfg.vram_size && m->cfg.vram) {
+        m->cfg.vram[pa - 0x02000000u] = v;
+        return;
+    }
+    if (pa >= 0x03200000u && pa < 0x03200200u) {
+        iomd_write(m, pa - 0x03200000u, v);
+        return;
+    }
+}
+
+static uint8_t *phys_fast_page(void *ctx, uint32_t pa, bool write)
+{
+    riscpc_t *m = ctx;
+    if (pa >= 0x10000000u && pa + 4096u <= 0x10000000u + m->cfg.ram_size && m->cfg.ram) {
+        return m->cfg.ram + (pa - 0x10000000u);
+    }
+    if (pa >= 0x02000000u && pa + 4096u <= 0x02000000u + m->cfg.vram_size && m->cfg.vram) {
+        return m->cfg.vram + (pa - 0x02000000u);
+    }
+    if (!write && pa < 0x00400000u && m->cfg.rom && m->cfg.rom_size) {
+        return (uint8_t *)m->cfg.rom + (pa & (m->cfg.rom_size - 1u));
+    }
+    return NULL;
+}
+
+/* ---- Lifecycle ---- */
+
+void riscpc_init(riscpc_t *m, const riscpc_config_t *cfg)
+{
+    memset(m, 0, sizeof(*m));
+    m->cfg = *cfg;
+    arm32_bus_t bus = {
+        .read32 = phys_read32,
+        .read8 = phys_read8,
+        .write32 = phys_write32,
+        .write8 = phys_write8,
+        .fast_page = phys_fast_page,
+        .coprocessor = NULL,
+        .ctx = m,
+    };
+    arm32_init(&m->cpu, cfg->cpu_id ? cfg->cpu_id : ARM32_ID_ARM610, &bus);
+    riscpc_reset(m);
+}
+
+void riscpc_reset(riscpc_t *m)
+{
+    if (m->cfg.ram && m->cfg.ram_size) memset(m->cfg.ram, 0, m->cfg.ram_size);
+    if (m->cfg.vram && m->cfg.vram_size) memset(m->cfg.vram, 0, m->cfg.vram_size);
+    m->id_lo = 0xE7u;
+    m->id_hi = 0xD4u;
+    m->version = 0x00u;
+    m->irqa_stat = IRQA_POR;
+    m->irqa_mask = 0;
+    m->irqb_stat = IRQB_KBD_TX;
+    m->irqb_mask = 0;
+    m->kbd_q_head = m->kbd_q_tail = 0;
+    m->kbd_cmd_expect = 0;
+    m->fiq_stat = 0;
+    m->fiq_mask = 0;
+    m->dmairq_stat = 0;
+    m->dmairq_mask = 0;
+    m->i2c_scl = m->i2c_sda = m->i2c_sda_out = true;
+    m->i2c_state = I2C_IDLE;
+    m->width = 640;
+    m->height = 480;
+    m->bpp = 8;
+    m->sig = 1;
+    m->frames = 0;
+    arm32_reset(&m->cpu);
+    update_irqs(m);
+}
+
+void riscpc_run_frame(riscpc_t *m)
+{
+    /* 30 MHz ARM610 @ 50 Hz = 600,000 cycles/frame, split into 20 x 1 ms slices */
+    for (int s = 0; s < 20; s++) {
+        m->slice_cycles = 30000;
+        arm32_run(&m->cpu, 30000);
+        m->slice_cycles = 0;
+        /* 2 MHz Timer 0: 2000 ticks per 1 ms slice */
+        if (m->t0_latch > 0) {
+            if (m->t0_count <= 2000u) {
+                m->t0_count = m->t0_latch;
+                m->irqa_stat |= IRQA_TIMER0;
+                update_irqs(m);
+            } else {
+                m->t0_count -= 2000u;
+            }
+        }
+    }
+    m->irqa_stat |= IRQA_VSYNC;
+    update_irqs(m);
+    m->frames++;
+}
+
+void riscpc_screen_mode(const riscpc_t *m, int *w, int *h, int *bpp)
+{
+    if (w) *w = m->width;
+    if (h) *h = m->height;
+    if (bpp) *bpp = m->bpp;
+}
+
+void riscpc_cmos_defaults(uint8_t cmos[RISCPC_CMOS_SIZE])
+{
+    memset(cmos, 0, RISCPC_CMOS_SIZE);
+    /* Standard RiscPC RISC OS 3.5/3.6/3.7 CMOS defaults:
+     * MonitorType 3 (VGA), Mode 27 (640x480x16), WimpMode 27, Desktop auto-start,
+     * UK keyboard (1), 1 floppy drive, 1 IDE drive */
+    cmos[0x1C] = 0x01;              /* Country: UK */
+    cmos[0x1E] = 0x80;              /* Boot into Desktop (Language = Desktop) */
+    cmos[0x80] = 0x01;              /* Floppies = 1 */
+    cmos[0x8C] = 0x01;              /* MonitorType = 3 (in bits), Sync = Auto */
+    cmos[0xC3] = 27;                /* WimpMode = 27 (640x480 16 colours) */
+    cmos[0xC4] = 0x08;              /* WimpFlags */
+    cmos[0xDC] = 0x1B;              /* ScreenMode = 27 */
+    cmos[0xE6] = 0x18;              /* MonitorType 3 (bits 4:3) */
+    /* PCF8583 CMOS checksum at byte 0xEF: sum of bytes 0x40..0xEE + 0x10..0x3F + 1 */
+    uint32_t sum = 1;
+    for (int i = 0x10; i < 0xEF; i++) {
+        sum += cmos[i];
+    }
+    cmos[0xEF] = (uint8_t)(sum & 0xFFu);
+}
+
+void riscpc_ps2_key(riscpc_t *m, uint8_t scancode, bool extended, bool pressed)
+{
+    if (extended) kbd_push(m, 0xE0u);
+    if (!pressed) kbd_push(m, 0xF0u);
+    kbd_push(m, scancode);
+}
+
+void riscpc_mouse(riscpc_t *m, int dx, int dy, uint8_t buttons)
+{
+    m->mouse_x = (uint8_t)(m->mouse_x + dx);
+    m->mouse_y = (uint8_t)(m->mouse_y - dy);
+    m->mouse_btn = buttons;
+}
+
+void riscpc_render_line_rgb565(const riscpc_t *m, int y, uint16_t *dst)
+{
+    int w = m->width;
+    if (y < 0 || y >= m->height || w <= 0) return;
+
+    uint32_t base = m->vid_init;
+    const uint8_t *mem = NULL;
+    uint32_t mem_size = 0;
+    if (base >= 0x02000000u && base < 0x02000000u + m->cfg.vram_size && m->cfg.vram) {
+        mem = m->cfg.vram;
+        mem_size = m->cfg.vram_size;
+        base -= 0x02000000u;
+    } else if (base >= 0x10000000u && base < 0x10000000u + m->cfg.ram_size && m->cfg.ram) {
+        mem = m->cfg.ram;
+        mem_size = m->cfg.ram_size;
+        base -= 0x10000000u;
+    }
+    if (!mem) {
+        memset(dst, 0, (size_t)w * sizeof(uint16_t));
+        return;
+    }
+
+    uint32_t stride = (uint32_t)w * (uint32_t)m->bpp / 8u;
+    uint32_t row = base + (uint32_t)y * stride;
+    if (row + stride > mem_size) {
+        memset(dst, 0, (size_t)w * sizeof(uint16_t));
+        return;
+    }
+
+    const uint8_t *p = mem + row;
+    switch (m->bpp) {
+    case 1:
+        for (int x = 0; x < w; x++) dst[x] = m->pal565[(p[x >> 3] >> (x & 7)) & 1u];
+        break;
+    case 2:
+        for (int x = 0; x < w; x++) dst[x] = m->pal565[(p[x >> 2] >> ((x & 3) * 2)) & 3u];
+        break;
+    case 4:
+        for (int x = 0; x < w; x++) dst[x] = m->pal565[(p[x >> 1] >> ((x & 1) * 4)) & 15u];
+        break;
+    case 8:
+        for (int x = 0; x < w; x++) dst[x] = m->pal565[p[x]];
+        break;
+    case 16:
+        for (int x = 0; x < w; x++) {
+            uint16_t v = (uint16_t)(p[x * 2] | ((uint16_t)p[x * 2 + 1] << 8));
+            uint32_t r = (v & 0x1Fu) << 3;
+            uint32_t g = ((v >> 5) & 0x1Fu) << 3;
+            uint32_t b = ((v >> 10) & 0x1Fu) << 3;
+            dst[x] = (uint16_t)(((r & 0xF8u) << 8) | ((g & 0xFCu) << 3) | (b >> 3));
+        }
+        break;
+    case 32:
+        for (int x = 0; x < w; x++) dst[x] = rgb24_to_565(le32_get(p + x * 4));
+        break;
+    default:
+        memset(dst, 0, (size_t)w * sizeof(uint16_t));
+        break;
+    }
+}
+
+#else
+typedef int riscpc_unused;
+#endif /* ARC_RISCPC */
