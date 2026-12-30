@@ -52,6 +52,13 @@ typedef struct {
     uint32_t vid_cur, vid_end, vid_start, vid_init, vid_cr;
     uint32_t cur_init;
     uint32_t sd0_cura, sd0_enda, sd0_curb, sd0_endb, sd0_cr, sd0_st;
+    uint32_t sd0_pos;
+    bool sd0_buf_a_valid, sd0_buf_b_valid;
+
+    /* 16-bit stereo audio output ring buffer (interleaved L, R) */
+    int16_t audio_ring[4096 * 2];
+    uint32_t audio_head, audio_tail;
+    uint32_t audio_rate;
 
     /* I2C CMOS (PCF8583) state machine */
     bool i2c_scl, i2c_sda;
@@ -89,3 +96,5 @@ void riscpc_render_line_rgb565(const riscpc_t *m, int y, uint16_t *dst);
 void riscpc_cmos_defaults(uint8_t cmos[RISCPC_CMOS_SIZE]);
 void riscpc_ps2_key(riscpc_t *m, uint8_t scancode, bool extended, bool pressed);
 void riscpc_mouse(riscpc_t *m, int dx, int dy, uint8_t buttons);
+int riscpc_audio_read(riscpc_t *m, int16_t *dst, int max_frames);
+uint32_t riscpc_audio_rate(const riscpc_t *m);

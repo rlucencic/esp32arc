@@ -5,6 +5,7 @@
 #ifdef ARC_RISCPC
 
 #include <string.h>
+#include "arc_internal.h"
 #include "riscpc.h"
 
 /* IOMD IRQA bits */
@@ -35,9 +36,106 @@ static void update_irqs(riscpc_t *m)
     arm32_set_fiq(&m->cpu, fiq);
 }
 
+/* IOMD DMA IRQ bits */
+#define DMAIRQ_SD0      0x10u
+
+static void sd0_update_irq(riscpc_t *m)
+{
+    if (m->sd0_st & 0x02u) {
+        m->dmairq_stat |= DMAIRQ_SD0;
+    } else {
+        m->dmairq_stat &= (uint8_t)~DMAIRQ_SD0;
+    }
+    update_irqs(m);
+}
+
+static uint32_t sd0_sample_rate(const riscpc_t *m)
+{
+    /* VIDC20 SFR (0xB0xxxx): period in microseconds (typically 22-48 us, or 41667 Hz / 20833 Hz) */
+    uint32_t sfr = m->vidc_sfr & 0xFFu;
+    if (sfr < 3u) return 44100u;
+    uint32_t rate = 1000000u / sfr;
+    if (rate < 4000u) rate = 4000u;
+    if (rate > 48000u) rate = 48000u;
+    return rate;
+}
+
+static void sd0_step_ms(riscpc_t *m)
+{
+    if (!(m->sd0_cr & 0x20u)) {
+        return; /* Sound DMA disabled */
+    }
+    uint32_t rate = sd0_sample_rate(m);
+    m->audio_rate = rate;
+    uint32_t frames = rate / 1000u;
+    if (frames < 8u) frames = 8u;
+    uint32_t bytes_needed = frames * 4u; /* 16-bit stereo = 4 bytes/frame */
+
+    bool use_b = (m->sd0_st & 0x01u) != 0;
+    uint32_t cur = use_b ? m->sd0_curb : m->sd0_cura;
+    uint32_t end = (use_b ? m->sd0_endb : m->sd0_enda) & 0x1FFFFFF0u;
+    bool valid = use_b ? m->sd0_buf_b_valid : m->sd0_buf_a_valid;
+
+    if (!valid) {
+        /* Buffer not primed: signal interrupt so OS fills it */
+        m->sd0_st |= 0x02u;
+        sd0_update_irq(m);
+        return;
+    }
+
+    if (m->sd0_pos < cur || m->sd0_pos > end + 16u) {
+        m->sd0_pos = cur;
+    }
+
+    uint32_t end_excl = end + 16u;
+    uint32_t avail = (end_excl > m->sd0_pos) ? (end_excl - m->sd0_pos) : 0;
+    uint32_t take = avail < bytes_needed ? avail : bytes_needed;
+
+    /* Copy 16-bit stereo PCM samples from DRAM into audio_ring */
+    if (m->cfg.ram && m->sd0_pos >= 0x10000000u &&
+        (m->sd0_pos - 0x10000000u) + take <= m->cfg.ram_size) {
+        const uint8_t *src = m->cfg.ram + (m->sd0_pos - 0x10000000u);
+        for (uint32_t i = 0; i + 3u < take; i += 4u) {
+            uint32_t next = (m->audio_head + 1u) & 4095u;
+            if (next == m->audio_tail) break;
+            int16_t l = (int16_t)(src[i] | ((uint16_t)src[i + 1u] << 8));
+            int16_t r = (int16_t)(src[i + 2u] | ((uint16_t)src[i + 3u] << 8));
+            m->audio_ring[m->audio_head * 2u] = l;
+            m->audio_ring[m->audio_head * 2u + 1u] = r;
+            m->audio_head = next;
+        }
+    }
+    m->sd0_pos += take;
+
+    if (m->sd0_pos >= end_excl) {
+        /* Buffer complete: flip A <-> B and assert Sound DMA IRQ */
+        if (use_b) {
+            m->sd0_buf_b_valid = false;
+            m->sd0_st &= (uint8_t)~0x01u;
+            m->sd0_pos = m->sd0_cura;
+        } else {
+            m->sd0_buf_a_valid = false;
+            m->sd0_st |= 0x01u;
+            m->sd0_pos = m->sd0_curb;
+        }
+        m->sd0_st |= 0x02u;
+        sd0_update_irq(m);
+    }
+}
+
 /* IOMD IRQB bits */
 #define IRQB_KBD_TX     0x40u
 #define IRQB_KBD_RX     0x80u
+
+static void kbd_pump(riscpc_t *m)
+{
+    if (!(m->irqb_stat & IRQB_KBD_RX) && m->kbd_q_tail != m->kbd_q_head) {
+        m->kbd_rx = m->kbd_q[m->kbd_q_tail];
+        m->kbd_q_tail = (uint8_t)((m->kbd_q_tail + 1u) & 31u);
+        m->irqb_stat |= IRQB_KBD_RX;
+        update_irqs(m);
+    }
+}
 
 static void kbd_push(riscpc_t *m, uint8_t b)
 {
@@ -45,12 +143,6 @@ static void kbd_push(riscpc_t *m, uint8_t b)
     if (next != m->kbd_q_tail) {
         m->kbd_q[m->kbd_q_head] = b;
         m->kbd_q_head = next;
-    }
-    if (!(m->irqb_stat & IRQB_KBD_RX) && m->kbd_q_tail != m->kbd_q_head) {
-        m->kbd_rx = m->kbd_q[m->kbd_q_tail];
-        m->kbd_q_tail = (uint8_t)((m->kbd_q_tail + 1u) & 31u);
-        m->irqb_stat |= IRQB_KBD_RX;
-        update_irqs(m);
     }
 }
 
@@ -344,11 +436,36 @@ static void iomd_write(riscpc_t *m, uint32_t off, uint32_t v)
     case 0x1DC: m->vid_init = v & 0x1FFFFFFCu; m->sig++; break;
     case 0x1E0: m->vid_cr = v; break;
     case 0x1C0: m->cur_init = v & 0x1FFFFFFCu; break;
-    case 0x180: m->sd0_cura = v; break;
-    case 0x184: m->sd0_enda = v; break;
-    case 0x188: m->sd0_curb = v; break;
-    case 0x18C: m->sd0_endb = v; break;
-    case 0x190: m->sd0_cr = v; break;
+    case 0x180: m->sd0_cura = v & 0x1FFFFFF0u; break;
+    case 0x184:
+        m->sd0_enda = v;
+        m->sd0_buf_a_valid = true;
+        if (!(m->sd0_st & 0x01u)) {
+            m->sd0_pos = m->sd0_cura;
+        }
+        m->sd0_st &= (uint8_t)~0x06u; /* clear INT & OVERRUN */
+        sd0_update_irq(m);
+        break;
+    case 0x188: m->sd0_curb = v & 0x1FFFFFF0u; break;
+    case 0x18C:
+        m->sd0_endb = v;
+        m->sd0_buf_b_valid = true;
+        if (m->sd0_st & 0x01u) {
+            m->sd0_pos = m->sd0_curb;
+        }
+        m->sd0_st &= (uint8_t)~0x06u;
+        sd0_update_irq(m);
+        break;
+    case 0x190:
+        m->sd0_cr = v;
+        if (v & 0x10u) {
+            /* CLEAR: reset Sound DMA channel 0 */
+            m->sd0_st = 0;
+            m->sd0_buf_a_valid = m->sd0_buf_b_valid = false;
+            m->sd0_pos = 0;
+            sd0_update_irq(m);
+        }
+        break;
     default: break;
     }
 }
@@ -368,17 +485,46 @@ static inline void le32_put(uint8_t *p, uint32_t v)
     p[3] = (uint8_t)(v >> 24);
 }
 
+static void sync_superio_irqs(riscpc_t *m)
+{
+    if (ioc.irqa & IRQA_FLOPPY_IDX) {
+        ioc.irqa &= (uint8_t)~IRQA_FLOPPY_IDX;
+        m->irqa_stat |= IRQA_FLOPPY_IDX;
+    }
+    uint8_t irqb_mask = (uint8_t)(IRQB_HDD | IRQB_DISCCHG);
+    m->irqb_stat = (uint8_t)((m->irqb_stat & ~irqb_mask) | (ioc.irqb & irqb_mask));
+    m->fiq_stat = (uint8_t)((m->fiq_stat & ~FIQ_FDRQ) | (ioc.fiq & FIQ_FDRQ));
+    update_irqs(m);
+}
+
+static void sync_superio(riscpc_t *m)
+{
+    arc.cpu.ticks = now_ticks(m);
+    c711_event();
+    ide_event();
+    sync_superio_irqs(m);
+}
+
 static uint32_t phys_read32(void *ctx, uint32_t pa)
 {
     riscpc_t *m = ctx;
     if (pa < 0x00400000u && m->cfg.rom && m->cfg.rom_size) {
         return le32_get(m->cfg.rom + (pa & (m->cfg.rom_size - 1u)));
     }
+    if (pa < 0x01000000u) {
+        return 0; /* Empty ROM bank 1 (no factory POST diagnostic link) */
+    }
     if (pa >= 0x02000000u && pa < 0x02000000u + m->cfg.vram_size && m->cfg.vram) {
         return le32_get(m->cfg.vram + (pa - 0x02000000u));
     }
     if (pa >= 0x10000000u && pa < 0x10000000u + m->cfg.ram_size && m->cfg.ram) {
         return le32_get(m->cfg.ram + (pa - 0x10000000u));
+    }
+    if (pa >= 0x03010000u && pa < 0x0302C000u) {
+        arc.cpu.ticks = now_ticks(m);
+        uint32_t v = c711_read(pa, false);
+        sync_superio_irqs(m);
+        return v;
     }
     if (pa >= 0x03200000u && pa < 0x03200200u) {
         return iomd_read(m, pa - 0x03200000u);
@@ -392,11 +538,20 @@ static uint8_t phys_read8(void *ctx, uint32_t pa)
     if (pa < 0x00400000u && m->cfg.rom && m->cfg.rom_size) {
         return m->cfg.rom[pa & (m->cfg.rom_size - 1u)];
     }
+    if (pa < 0x01000000u) {
+        return 0;
+    }
     if (pa >= 0x02000000u && pa < 0x02000000u + m->cfg.vram_size && m->cfg.vram) {
         return m->cfg.vram[pa - 0x02000000u];
     }
     if (pa >= 0x10000000u && pa < 0x10000000u + m->cfg.ram_size && m->cfg.ram) {
         return m->cfg.ram[pa - 0x10000000u];
+    }
+    if (pa >= 0x03010000u && pa < 0x0302C000u) {
+        arc.cpu.ticks = now_ticks(m);
+        uint8_t v = (uint8_t)c711_read(pa, true);
+        sync_superio_irqs(m);
+        return v;
     }
     if (pa >= 0x03200000u && pa < 0x03200200u) {
         return (uint8_t)iomd_read(m, pa - 0x03200000u);
@@ -414,6 +569,12 @@ static void phys_write32(void *ctx, uint32_t pa, uint32_t v)
     if (pa >= 0x02000000u && pa < 0x02000000u + m->cfg.vram_size && m->cfg.vram) {
         le32_put(m->cfg.vram + (pa - 0x02000000u), v);
         m->video_dirty = true;
+        return;
+    }
+    if (pa >= 0x03010000u && pa < 0x0302C000u) {
+        arc.cpu.ticks = now_ticks(m);
+        c711_write(pa, v, false);
+        sync_superio_irqs(m);
         return;
     }
     if (pa >= 0x03200000u && pa < 0x03200200u) {
@@ -436,6 +597,12 @@ static void phys_write8(void *ctx, uint32_t pa, uint8_t v)
     if (pa >= 0x02000000u && pa < 0x02000000u + m->cfg.vram_size && m->cfg.vram) {
         m->cfg.vram[pa - 0x02000000u] = v;
         m->video_dirty = true;
+        return;
+    }
+    if (pa >= 0x03010000u && pa < 0x0302C000u) {
+        arc.cpu.ticks = now_ticks(m);
+        c711_write(pa, v, true);
+        sync_superio_irqs(m);
         return;
     }
     if (pa >= 0x03200000u && pa < 0x03200200u) {
@@ -486,7 +653,7 @@ void riscpc_reset(riscpc_t *m)
     m->id_lo = 0xE7u;
     m->id_hi = 0xD4u;
     m->version = 0x00u;
-    m->irqa_stat = IRQA_POR;
+    m->irqa_stat = 0;               /* Clear POR so RISC OS skips hardware factory POST */
     m->irqa_mask = 0;
     m->irqb_stat = IRQB_KBD_TX;
     m->irqb_mask = 0;
@@ -496,6 +663,11 @@ void riscpc_reset(riscpc_t *m)
     m->fiq_mask = 0;
     m->dmairq_stat = 0;
     m->dmairq_mask = 0;
+    m->sd0_cr = m->sd0_st = 0;
+    m->sd0_buf_a_valid = m->sd0_buf_b_valid = false;
+    m->sd0_pos = 0;
+    m->audio_head = m->audio_tail = 0;
+    m->audio_rate = 44100u;
     m->i2c_scl = m->i2c_sda = m->i2c_sda_out = true;
     m->i2c_state = I2C_IDLE;
     m->width = 640;
@@ -503,6 +675,13 @@ void riscpc_reset(riscpc_t *m)
     m->bpp = 8;
     m->sig = 1;
     m->frames = 0;
+    /* Bridge SMC FDC37C665GT (c711.c + ide.c) for floppy & IDE drives */
+    arc.cfg.model = ARC_MODEL_A5000;
+    arc.tick_mhz = 30;
+    arc.cpu.ticks = 0;
+    ioc.irqa = ioc.irqb = ioc.fiq = 0;
+    c711_reset();
+    ide_reset();
     arm32_reset(&m->cpu);
     update_irqs(m);
 }
@@ -524,6 +703,9 @@ void riscpc_run_frame(riscpc_t *m)
                 m->t0_count -= 2000u;
             }
         }
+        sd0_step_ms(m);
+        kbd_pump(m);
+        sync_superio(m);
     }
     m->irqa_stat |= IRQA_VSYNC;
     update_irqs(m);
@@ -581,6 +763,23 @@ void riscpc_mouse(riscpc_t *m, int dx, int dy, uint8_t buttons)
     m->mouse_x = (uint8_t)(m->mouse_x + dx);
     m->mouse_y = (uint8_t)(m->mouse_y - dy);
     m->mouse_btn = buttons;
+}
+
+int riscpc_audio_read(riscpc_t *m, int16_t *dst, int max_frames)
+{
+    int n = 0;
+    while (n < max_frames && m->audio_tail != m->audio_head) {
+        dst[n * 2] = m->audio_ring[m->audio_tail * 2u];
+        dst[n * 2 + 1] = m->audio_ring[m->audio_tail * 2u + 1u];
+        m->audio_tail = (m->audio_tail + 1u) & 4095u;
+        n++;
+    }
+    return n;
+}
+
+uint32_t riscpc_audio_rate(const riscpc_t *m)
+{
+    return m->audio_rate ? m->audio_rate : 44100u;
 }
 
 void riscpc_render_line_rgb565(const riscpc_t *m, int y, uint16_t *dst)
