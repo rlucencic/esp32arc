@@ -49,14 +49,40 @@ static void sd0_update_irq(riscpc_t *m)
     update_irqs(m);
 }
 
+static inline int16_t vidc_log_decode(uint8_t b)
+{
+    int chord = b >> 5;
+    int point = (b & 0x1E) >> 1;
+    int v = ((16 + point) << chord) - 16;
+    return (int16_t)((b & 1) ? -v * 8 : v * 8);
+}
+
+static inline void audio_push_sample(riscpc_t *m, int16_t l, int16_t r)
+{
+    uint32_t next = (m->audio_head + 1u) & 4095u;
+    if (next == m->audio_tail) return;
+    m->audio_ring[m->audio_head * 2u] = l;
+    m->audio_ring[m->audio_head * 2u + 1u] = r;
+    m->audio_head = next;
+}
+
 static uint32_t sd0_sample_rate(const riscpc_t *m)
 {
-    /* VIDC20 SFR (0xB0xxxx): period in microseconds (typically 22-48 us, or 41667 Hz / 20833 Hz) */
     uint32_t sfr = m->vidc_sfr & 0xFFu;
-    if (sfr < 3u) return 44100u;
-    uint32_t rate = 1000000u / sfr;
+    uint32_t rate;
+    if (m->vidc_scr & 0x02u) {
+        /* 16-bit linear stereo: SCR bit 0 = 0 external 11.2896 MHz, 1 internal 24 MHz */
+        if (!(m->vidc_scr & 0x01u)) {
+            rate = 44100u / (sfr + 1u);
+        } else {
+            rate = sfr >= 3u ? (1000000u / sfr) : 41667u;
+        }
+    } else {
+        /* 8-bit VIDC1a logarithmic sound: 1 MHz / (SFR + 2) bytes/sec */
+        rate = 1000000u / (sfr + 2u);
+    }
     if (rate < 4000u) rate = 4000u;
-    if (rate > 48000u) rate = 48000u;
+    if (rate > 125000u) rate = 125000u;
     return rate;
 }
 
@@ -65,61 +91,94 @@ static void sd0_step_ms(riscpc_t *m)
     if (!(m->sd0_cr & 0x20u)) {
         return; /* Sound DMA disabled */
     }
+    bool is_16bit = (m->vidc_scr & 0x02u) != 0;
     uint32_t rate = sd0_sample_rate(m);
     m->audio_rate = rate;
-    uint32_t frames = rate / 1000u;
-    if (frames < 8u) frames = 8u;
-    uint32_t bytes_needed = frames * 4u; /* 16-bit stereo = 4 bytes/frame */
+    uint32_t step_bytes = is_16bit ? 4u : 1u;
 
-    bool use_b = (m->sd0_st & 0x01u) != 0;
-    uint32_t cur = use_b ? m->sd0_curb : m->sd0_cura;
-    uint32_t end = (use_b ? m->sd0_endb : m->sd0_enda) & 0x1FFFFFF0u;
-    bool valid = use_b ? m->sd0_buf_b_valid : m->sd0_buf_a_valid;
+    m->audio_in_accum += rate;
+    uint32_t in_units = m->audio_in_accum / 1000u;
+    m->audio_in_accum %= 1000u;
+    if (in_units == 0) in_units = 1u;
 
-    if (!valid) {
-        /* Buffer not primed: signal interrupt so OS fills it */
-        m->sd0_st |= 0x02u;
-        sd0_update_irq(m);
-        return;
-    }
+    m->audio_out_accum += ARC_AUDIO_HZ;
+    uint32_t out_frames = m->audio_out_accum / 1000u;
+    m->audio_out_accum %= 1000u;
 
-    if (m->sd0_pos < cur || m->sd0_pos > end + 16u) {
-        m->sd0_pos = cur;
-    }
+    uint32_t out_done = 0;
+    uint32_t unit_idx = 0;
+    static const uint8_t sir_left[8] = { 9, 18, 15, 12, 9, 6, 3, 0 };
 
-    uint32_t end_excl = end + 16u;
-    uint32_t avail = (end_excl > m->sd0_pos) ? (end_excl - m->sd0_pos) : 0;
-    uint32_t take = avail < bytes_needed ? avail : bytes_needed;
+    while (unit_idx < in_units) {
+        bool use_b = (m->sd0_st & 0x01u) != 0;
+        uint32_t cur = use_b ? m->sd0_curb : m->sd0_cura;
+        uint32_t raw_end = use_b ? m->sd0_endb : m->sd0_enda;
+        uint32_t end = raw_end & 0x1FFFFFF0u;
+        bool valid = use_b ? m->sd0_buf_b_valid : m->sd0_buf_a_valid;
 
-    /* Copy 16-bit stereo PCM samples from DRAM into audio_ring */
-    if (m->cfg.ram && m->sd0_pos >= 0x10000000u &&
-        (m->sd0_pos - 0x10000000u) + take <= m->cfg.ram_size) {
-        const uint8_t *src = m->cfg.ram + (m->sd0_pos - 0x10000000u);
-        for (uint32_t i = 0; i + 3u < take; i += 4u) {
-            uint32_t next = (m->audio_head + 1u) & 4095u;
-            if (next == m->audio_tail) break;
-            int16_t l = (int16_t)(src[i] | ((uint16_t)src[i + 1u] << 8));
-            int16_t r = (int16_t)(src[i + 2u] | ((uint16_t)src[i + 3u] << 8));
-            m->audio_ring[m->audio_head * 2u] = l;
-            m->audio_ring[m->audio_head * 2u + 1u] = r;
-            m->audio_head = next;
+        if (!valid) {
+            m->sd0_st |= 0x06u; /* INT + OVERRUN */
+            sd0_update_irq(m);
+            break;
         }
-    }
-    m->sd0_pos += take;
 
-    if (m->sd0_pos >= end_excl) {
-        /* Buffer complete: flip A <-> B and assert Sound DMA IRQ */
-        if (use_b) {
-            m->sd0_buf_b_valid = false;
-            m->sd0_st &= (uint8_t)~0x01u;
-            m->sd0_pos = m->sd0_cura;
+        uint32_t end_excl = end + 16u;
+        if (m->sd0_pos < cur || m->sd0_pos > end_excl) {
+            m->sd0_pos = cur;
+        }
+
+        uint32_t avail_units = (end_excl > m->sd0_pos) ? ((end_excl - m->sd0_pos) / step_bytes) : 0;
+        uint32_t take_units = in_units - unit_idx;
+        if (take_units > avail_units) take_units = avail_units;
+
+        if (m->cfg.ram && m->sd0_pos >= 0x10000000u &&
+            (m->sd0_pos - 0x10000000u) + take_units * step_bytes <= m->cfg.ram_size) {
+            const uint8_t *src = m->cfg.ram + (m->sd0_pos - 0x10000000u);
+            for (uint32_t i = 0; i < take_units; i++) {
+                if (is_16bit) {
+                    uint32_t off = i * 4u;
+                    m->audio_last_l = (int16_t)(src[off] | ((uint16_t)src[off + 1u] << 8));
+                    m->audio_last_r = (int16_t)(src[off + 2u] | ((uint16_t)src[off + 3u] << 8));
+                } else {
+                    int16_t s = vidc_log_decode(src[i]);
+                    int l = sir_left[m->vidc_sir[m->sd0_ch] & 7u];
+                    m->audio_last_l = (int16_t)((s * l) / 18);
+                    m->audio_last_r = (int16_t)((s * (18 - l)) / 18);
+                    m->sd0_ch = (uint8_t)((m->sd0_ch + 1u) & 7u);
+                }
+                unit_idx++;
+                uint32_t target_out = (unit_idx * out_frames) / in_units;
+                while (out_done < target_out) {
+                    audio_push_sample(m, m->audio_last_l, m->audio_last_r);
+                    out_done++;
+                }
+            }
         } else {
-            m->sd0_buf_a_valid = false;
-            m->sd0_st |= 0x01u;
-            m->sd0_pos = m->sd0_curb;
+            unit_idx += take_units;
         }
-        m->sd0_st |= 0x02u;
-        sd0_update_irq(m);
+        m->sd0_pos += take_units * step_bytes;
+
+        if (m->sd0_pos >= end_excl) {
+            if (use_b) {
+                m->sd0_buf_b_valid = false;
+                m->sd0_st &= (uint8_t)~0x01u;
+                m->sd0_pos = m->sd0_cura;
+            } else {
+                m->sd0_buf_a_valid = false;
+                m->sd0_st |= 0x01u;
+                m->sd0_pos = m->sd0_curb;
+            }
+            if (raw_end & 0x40000000u) {
+                m->sd0_cr &= ~0x20u; /* Last buffer: stop DMA */
+            }
+            m->sd0_st |= 0x02u;
+            sd0_update_irq(m);
+            if (raw_end & 0x40000000u) break;
+        }
+    }
+    while (out_done < out_frames) {
+        audio_push_sample(m, m->audio_last_l, m->audio_last_r);
+        out_done++;
     }
 }
 
@@ -313,6 +372,8 @@ static void vidc20_write(riscpc_t *m, uint32_t v)
         m->v_reg[reg & 0x0Fu] = (uint16_t)(v & 0x1FFFu);
         if ((reg & 0x0Fu) == 6 || (reg & 0x0Fu) == 7) m->sig++;
         vidc20_recalc(m);
+    } else if (reg >= 0xA0u && reg < 0xA8u) {
+        m->vidc_sir[reg & 7u] = (uint8_t)(v & 7u);
     } else if (reg == 0xB0u) {
         m->vidc_sfr = v & 0xFFFFu;
     } else if (reg == 0xB1u) {
@@ -439,29 +500,33 @@ static void iomd_write(riscpc_t *m, uint32_t off, uint32_t v)
     case 0x1E0: m->vid_cr = v; break;
     case 0x1C0: m->cur_init = v & 0x1FFFFFFCu; break;
     case 0x180: m->sd0_cura = v & 0x1FFFFFF0u; break;
-    case 0x184:
+    case 0x184: {
+        bool was_valid = m->sd0_buf_a_valid;
         m->sd0_enda = v;
         m->sd0_buf_a_valid = true;
-        if (!(m->sd0_st & 0x01u)) {
+        if (!(m->sd0_st & 0x01u) && !was_valid) {
             m->sd0_pos = m->sd0_cura;
         }
         m->sd0_st &= (uint8_t)~0x06u; /* clear INT & OVERRUN */
         sd0_update_irq(m);
         break;
+    }
     case 0x188: m->sd0_curb = v & 0x1FFFFFF0u; break;
-    case 0x18C:
+    case 0x18C: {
+        bool was_valid = m->sd0_buf_b_valid;
         m->sd0_endb = v;
         m->sd0_buf_b_valid = true;
-        if (m->sd0_st & 0x01u) {
+        if ((m->sd0_st & 0x01u) && !was_valid) {
             m->sd0_pos = m->sd0_curb;
         }
         m->sd0_st &= (uint8_t)~0x06u;
         sd0_update_irq(m);
         break;
+    }
     case 0x190:
         m->sd0_cr = v;
-        if (v & 0x10u) {
-            /* CLEAR: reset Sound DMA channel 0 */
+        if (v & 0x80u) {
+            /* IOMD SD0CR bit 7 = CLEAR (reset channel to buffer A) */
             m->sd0_st = 0;
             m->sd0_buf_a_valid = m->sd0_buf_b_valid = false;
             m->sd0_pos = 0;
@@ -674,6 +739,10 @@ void riscpc_reset(riscpc_t *m)
     m->sd0_pos = 0;
     m->audio_head = m->audio_tail = 0;
     m->audio_rate = 44100u;
+    m->audio_in_accum = m->audio_out_accum = 0;
+    m->audio_last_l = m->audio_last_r = 0;
+    m->sd0_ch = 0;
+    for (int i = 0; i < 8; i++) m->vidc_sir[i] = 4;
     m->i2c_scl = m->i2c_sda = m->i2c_sda_out = true;
     m->i2c_state = I2C_IDLE;
     m->width = 640;

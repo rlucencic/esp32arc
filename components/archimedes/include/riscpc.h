@@ -55,10 +55,14 @@ typedef struct {
     uint32_t sd0_pos;
     bool sd0_buf_a_valid, sd0_buf_b_valid;
 
-    /* 16-bit stereo audio output ring buffer (interleaved L, R) */
+    /* 16-bit stereo audio output ring buffer (interleaved L, R at ARC_AUDIO_HZ) */
     int16_t audio_ring[4096 * 2];
     uint32_t audio_head, audio_tail;
     uint32_t audio_rate;
+    uint32_t audio_in_accum, audio_out_accum;
+    int16_t audio_last_l, audio_last_r;
+    uint8_t sd0_ch;
+    uint8_t vidc_sir[8];
 
     /* I2C CMOS (PCF8583) state machine */
     bool i2c_scl, i2c_sda;
