@@ -697,9 +697,26 @@ void riscpc_run_frame(riscpc_t *m)
 {
     /* 30 MHz ARM610 @ 50 Hz = 600,000 cycles/frame, split into 20 x 1 ms slices */
     for (int s = 0; s < 20; s++) {
-        m->slice_cycles = 30000;
-        arm32_run(&m->cpu, 30000);
-        m->slice_cycles = 0;
+        int rem = 30000;
+        while (rem > 0) {
+            uint64_t now = m->cpu.ticks;
+            uint64_t ev = c711_next_event();
+            uint64_t iev = ide_next_event();
+            if (iev < ev) ev = iev;
+            int chunk = rem;
+            if (ev < now + (uint64_t)chunk) {
+                chunk = (ev > now) ? (int)(ev - now) : 64;
+                if (chunk < 64) chunk = 64;
+                if (chunk > rem) chunk = rem;
+            }
+            m->slice_cycles = chunk;
+            arm32_run(&m->cpu, chunk);
+            m->slice_cycles = 0;
+            rem -= chunk;
+            if (c711_next_event() <= m->cpu.ticks || ide_next_event() <= m->cpu.ticks) {
+                sync_superio(m);
+            }
+        }
         /* 2 MHz Timer 0: 2000 ticks per 1 ms slice */
         if (m->t0_latch > 0) {
             if (m->t0_count <= 2000u) {
@@ -816,8 +833,8 @@ void riscpc_render_line_rgb565(const riscpc_t *m, int y, uint16_t *dst)
     uint32_t mem_origin = (mem == m->cfg.vram) ? 0x02000000u : 0x10000000u;
     if (m->vid_end > m->vid_start && m->vid_start >= mem_origin && m->vid_end < mem_origin + mem_size) {
         uint32_t vstart = m->vid_start - mem_origin;
-        /* IOMD VEND is programmed to end_of_buffer - 128 (VRAM) or - 16 (DRAM) */
-        uint32_t vend = (m->vid_end - mem_origin) + ((mem == m->cfg.vram) ? 128u : 16u);
+        /* IOMD VEND is programmed to end_of_buffer - 2048 (VRAM SAM) or - 16 (DRAM) */
+        uint32_t vend = (m->vid_end - mem_origin) + ((mem == m->cfg.vram) ? 2048u : 16u);
         uint32_t vsize = vend - vstart;
         if (vsize >= stride && row >= vend) {
             row = vstart + ((row - vend) % vsize);
